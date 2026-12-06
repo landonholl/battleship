@@ -3,7 +3,7 @@
 Usage:  python3 server.py -p <port>      (5000 in the CML deployment)
 
 One thread, one selectors.DefaultSelector, non-blocking sockets, and a
-receive and send buffer per connection (docs/concurrency_design.md #2).
+receive and send buffer per connection (docs/sprint_2_concurrency.md #2).
 The game rules live in game.py, the MALFORMED checks in validate.py, and
 the framing in framing.py.
 """
@@ -139,11 +139,13 @@ class Server:
             data = conn.sock.recv(RECV_SIZE)
         except BlockingIOError:
             return                      # not ready after all; not a loss
-        except (ConnectionResetError, ConnectionAbortedError):
-            self.game.player_lost(conn)     # abrupt drop (#5 row 4)
+        except (ConnectionResetError, ConnectionAbortedError) as error:
+            # abrupt drop (#5 row 4): the seat may be held (#5, Reconnection)
+            self.game.player_dropped(conn, f"caught {type(error).__name__}")
             return
         if data == b"":
-            self.game.player_lost(conn)     # clean close, EOF (#5 row 3)
+            # clean close, EOF (#5 row 3): the seat may be held, as above
+            self.game.player_dropped(conn, "recv() returned b'' (EOF)")
             return
         if conn.closing:
             return                      # read, but thrown away (#5 step 2)
@@ -173,8 +175,10 @@ class Server:
             sent = conn.sock.send(conn.out)
         except BlockingIOError:
             return                      # OS buffer full; try again later
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            self.game.player_lost(conn)     # the peer is gone (#5 row 4)
+        except (BrokenPipeError, ConnectionResetError,
+                ConnectionAbortedError) as error:
+            # the peer is gone (#5 row 4): the seat may be held (#5)
+            self.game.player_dropped(conn, f"caught {type(error).__name__}")
             return
         del conn.out[:sent]
         if not conn.out:

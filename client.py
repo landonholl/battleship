@@ -269,6 +269,9 @@ class Match:
         self.opp_name = "opponent"
         self.board_size = 0
         self.fleet = []
+        # "PLACE_FLEET" or "MOVE" while the reply to it has not arrived, so
+        # a STATE_RESUME that crosses it on the wire never prompts twice.
+        self.pending = None
 
     def opp_id(self):
         return "Player_2" if self.link.player_id == "Player_1" \
@@ -283,6 +286,7 @@ class Match:
         """PLACE_FLEET (#2)."""
         ships = choose_layout(self.board_size, self.fleet)
         self.link.send("PLACE_FLEET", {"ships": ships})
+        self.pending = "PLACE_FLEET"
         print("Fleet sent. Waiting for the server to check it...")
 
     def ask_move(self):
@@ -296,6 +300,7 @@ class Match:
                 break
             print("  Type a row letter and a column number, e.g. B7")
         self.link.send("MOVE", {"row": cell[0], "col": cell[1]})
+        self.pending = "MOVE"
 
     def on_lobby_wait(self, p):
         """LOBBY_WAIT: store the assigned ID and use it from now on."""
@@ -315,6 +320,7 @@ class Match:
 
     def on_fleet_accepted(self, p):
         """FLEET_ACCEPTED: the fleet is final."""
+        self.pending = None
         if p["opponent_ready"]:
             print("Fleet accepted. Both fleets are placed: the battle "
                   "begins!")
@@ -324,6 +330,12 @@ class Match:
 
     def on_state_update(self, p):
         """STATE_UPDATE: redraw, show the last shot, prompt or wait."""
+        self.pending = None
+        self.show_state(p, prompt=True)
+
+    def show_state(self, p, prompt):
+        """Draw a STATE_UPDATE view (also STATE_RESUME's), then prompt for a
+        shot if it is this player's turn and prompt is true."""
         me, opp = self.link.player_id, self.opp_id()
         print("\n" + "=" * 62)
         shot = p["last_shot"]
@@ -342,16 +354,48 @@ class Match:
         print(f"Score: ships afloat: you {left.get(me)}, {self.opp_name} "
               f"{left.get(opp)}  |  shots fired this game: "
               f"{p['shots_fired']}")
-        if p["active_player"] == me:
+        if p["active_player"] != me:
+            print(f"Waiting for {self.opp_name} ({opp}) to fire...")
+        elif prompt:
             print(">>> Your Turn <<<")
             self.ask_move()
         else:
-            print(f"Waiting for {self.opp_name} ({opp}) to fire...")
+            print(">>> Your Turn <<< (waiting for the reply to your shot)")
+
+    def on_player_disconnected(self, p):
+        """PLAYER_DISCONNECTED (#2): the opponent dropped; the seat is held."""
+        print(f"\n[!] {self.opp_name} ({p['player_id']}) lost their "
+              f"connection. The server is holding the game for "
+              f"{p['grace_period']} s while they reconnect...")
+
+    def on_state_resume(self, p):
+        """STATE_RESUME (#2): a held seat was reattached. Everything needed
+        is in the payload, so a restarted client picks up where it was."""
+        rejoined = self.link.player_id is None     # this is the new client
+        self.link.player_id = p["assigned_id"]
+        self.opp_name = p["opponent_name"]
+        self.board_size = p["board_size"]
+        self.fleet = p["fleet"]
+        if rejoined:
+            print(f"\n=== RESUMED: you are {self.link.player_id} again, vs "
+                  f"{self.opp_name} ({self.opp_id()}). Nothing was lost. ===")
+        else:
+            print(f"\n=== {self.opp_name} reconnected. The game resumes. ===")
+        if p["phase"] == "PLAYER_TURN":
+            self.show_state(p, prompt=self.pending is None)
+        elif p["fleet_placed"]:
+            print_grids(f"Your fleet ({self.my_name}), already accepted",
+                        p["your_board"])
+            print(f"Waiting for {self.opp_name} to place their fleet...")
+        elif self.pending is None:
+            self.send_fleet()       # FLEET_PLACEMENT, no fleet stored yet
 
     def on_error(self, p):
         """ERROR: show it, then retry what failed (#2, ERROR)."""
         print(f"[server] {p['code']}: {p['message']}")
         code, rejected = p["code"], p["rejected_type"]
+        if rejected == self.pending:
+            self.pending = None     # this ERROR is the reply to it
         if code in CLOSING_CODES:
             print("The server closed the connection.")
             sys.exit(1)
@@ -399,6 +443,8 @@ class Match:
             "STATE_UPDATE": self.on_state_update,
             "ERROR": self.on_error,
             "GAME_OVER": self.on_game_over,
+            "PLAYER_DISCONNECTED": self.on_player_disconnected,
+            "STATE_RESUME": self.on_state_resume,
         }
         while True:
             message = self.link.receive()
@@ -414,7 +460,8 @@ class Match:
 def ask_name():
     """display_name: 1 to 20 letters a to z (#2, CONNECT)."""
     while True:
-        name = ask("Your display name (1 to 20 letters a-z): ").lower()
+        name = ask("Your display name (1 to 20 letters a-z, the same name "
+                   "rejoins a game you dropped out of): ").lower()
         if NAME_PATTERN.fullmatch(name):
             return name
         print("  Use only the letters a to z, no spaces, at most 20.")
@@ -431,7 +478,8 @@ def main():
         name = ask_name()
         link.send("CONNECT", {"display_name": name, "version": VERSION})
         Match(link, name).play()
-    except (QuitGame, KeyboardInterrupt):
+    except QuitGame:
+        # Typed quit: a graceful quit (#5 row 2). The game ends at once.
         if link.player_id is not None:
             try:
                 link.sock.sendall(encode_message(
@@ -439,6 +487,11 @@ def main():
             except OSError:
                 pass                    # already gone; nothing to tell
         print("\nYou left the game.")
+    except KeyboardInterrupt:
+        # Ctrl+C: no DISCONNECT, so the server sees a dropped connection
+        # (#5 rows 3 and 4) and holds the seat (#5, Reconnection).
+        print("\nClient stopped (Ctrl+C). If a game was running, run the "
+              "client again with the same display name to rejoin it.")
     finally:
         sock.close()
 

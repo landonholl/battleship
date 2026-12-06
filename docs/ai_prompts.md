@@ -23,11 +23,11 @@ You are the only AI assistant on this project: a two-player console Battleship
 game over TCP, written in Python, for CS 457.
 
 THE SPECIFICATION
-- docs/protocol_blueprint.md is the single source of truth.
-  docs/fsm_specification.md is the server state machine and must agree with it.
-  docs/concurrency_design.md is the server's concurrency design and must
+- docs/sprint_1_protocol.md is the single source of truth.
+  docs/sprint_1_fsm.md is the server state machine and must agree with it.
+  docs/sprint_2_concurrency.md is the server's concurrency design and must
   agree with both.
-  sow_template_LH.md follows the blueprint.
+  sprint_0_sow.md follows the blueprint.
 - Before writing anything, read the blueprint sections the task touches, and
   name them in your answer (e.g. "implements #6, The Receiver Algorithm").
 - You implement the spec. You never change it to fit the code. If the code
@@ -49,13 +49,14 @@ THE PROTOCOL IN SHORT (the blueprint has the full schema)
 - Message types (#2), and no others:
     Client -> Server: CONNECT, PLACE_FLEET, MOVE, DISCONNECT
     Server -> Client: LOBBY_WAIT, GAME_START, FLEET_ACCEPTED, STATE_UPDATE,
-                      ERROR, GAME_OVER
+                      ERROR, GAME_OVER, PLAYER_DISCONNECTED, STATE_RESUME
 - Error codes (#3), and no others: MALFORMED, FRAME_TOO_LARGE,
   VERSION_MISMATCH, ROOM_FULL, WRONG_PHASE, INVALID_PLACEMENT, OUT_OF_TURN,
   INVALID_COORD, ALREADY_FIRED. Shape checks (MALFORMED) run before game rules.
   A rejected message changes no state.
-- Server states (fsm_specification.md): INIT, WAITING_FOR_PLAYERS, GAME_START,
-  FLEET_PLACEMENT, PLAYER_TURN, EVALUATE_MOVE, CHECK_WIN, GAME_OVER, CLEANUP.
+- Server states (sprint_1_fsm.md): INIT, WAITING_FOR_PLAYERS, GAME_START,
+  FLEET_PLACEMENT, PLAYER_TURN, EVALUATE_MOVE, CHECK_WIN,
+  WAITING_FOR_RECONNECT, GAME_OVER, CLEANUP.
   Only the transitions in the diagram exist.
 - The server is the only authority. It alone holds the boards and
   active_player, checks every player_id against the socket it arrived on, and
@@ -63,7 +64,7 @@ THE PROTOCOL IN SHORT (the blueprint has the full schema)
 - Every way a game can end is in the #5 table, including the 500 s timeouts
   and the 64 KB buffer caps. Do not invent other endings.
 - Timers (#5 Timeouts), and no others: 500 s placement and turn, 10 s game
-  over, 30 s connect.
+  over, 30 s connect, 60 s reconnection grace.
 
 CODE RULES
 - Server: one thread, selectors.DefaultSelector, non-blocking sockets, and
@@ -76,7 +77,9 @@ CODE RULES
 - No generic socket boilerplate. Every function maps to a named message type,
   error code, FSM state, or blueprint section, and a comment says which.
 - b"" (EOF), ConnectionResetError, ConnectionAbortedError, and BrokenPipeError
-  mean the player is lost (#7). BlockingIOError is not a disconnect.
+  mean the player dropped (#7). In placement or turns the seat is held 60 s
+  for a reconnect (#5, Reconnection); anywhere else the player is lost.
+  BlockingIOError is not a disconnect.
 - Nothing is queued to a connection that is closing (#7). A closing socket is
   still read, but the bytes are thrown away (#5).
 - Keep each piece small enough for me to explain line by line. Code I cannot
@@ -93,6 +96,8 @@ HOW WE WORK
 ```
 
 ---
+
+**File names in the prompts below.** In Sprint 5 the design docs were renamed to the names the final submission requires: `docs/protocol_blueprint.md` is now `docs/sprint_1_protocol.md`, `docs/fsm_specification.md` is `docs/sprint_1_fsm.md`, `docs/concurrency_design.md` is `docs/sprint_2_concurrency.md`, and `sow_template_LH.md` is `sprint_0_sow.md`. The standing prompt above uses the new names. The component prompts below are kept exactly as they were used, with the old names.
 
 ## Component Prompt: The Receiver Algorithm Scaffold Prompt
 
@@ -409,7 +414,7 @@ AI output on this project is not taken on trust. Each check below was run during
 
 **Changes made from Sprint 0 to Sprint 1.** During Sprint 1, I dropped automatic reconnects as too complex, set the 500 s timeouts, asked for an explicit reply to every setup step, which led to `FLEET_ACCEPTED`, and chose the 64 KB send buffer cap after the model pointed out the risk.
 
-**Checks run during Sprint 2.** The concurrency design (`docs/concurrency_design.md`) was checked the same way:
+**Checks run during Sprint 2.** The concurrency design (`docs/sprint_2_concurrency.md`) was checked the same way:
 
 - **The event loop, run as written.** The loop in its 2.6 was pulled straight out of the document and run against real sockets on localhost, 16 checks. Among them: one client stuck mid-frame does not delay the other, an idle loop wakes about once a second and never spins, EOF closes and unregisters a socket, one handler closing another socket in the same pass does not crash, a rejected client gets its `ERROR` and then a clean EOF, and `accept()` raising `OSError` (EMFILE) does not crash. With the `is_open` guard removed, the server crashed with `OSError 10038`, which is why the guard is there.
 - **Scores rebuilt from the blueprint's examples.** Storing only the fleets and the fired-at cells (its 4.1) and computing everything else rebuilt `Player_1`'s `STATE_UPDATE` example in #2 exactly, and recounting the `GAME_OVER` example's boards gave its `stats` exactly.
@@ -426,3 +431,11 @@ AI output on this project is not taken on trust. Each check below was run during
 - **Review found and fixed:** the first end-to-end run looked hung. The game was correct: it had finished before the 3rd client connected, so that client was seated in the next game's lobby. The test was changed to type at human speed. The client's column header ran `9` and `10` together (`910`), so cells were widened to 3 characters.
 
 **Changes made in Sprint 3.** The Sprint 3 requirements made the port a required `-p` argument on both programs, so the spec was changed first: the port comes from `-p` (5000 in the CML deployment), the server binds `0.0.0.0` explicitly, and the client takes the server's hostname with `-i`. The FSM diagram's `INIT` label changed with it, and its Mermaid Live link was regenerated. The standing prompt now says the no-blocking rule is the server's: the client is one player's console and may block in `recv()`, `sendall()`, and `input()`.
+
+**Changes made in Sprint 5.** Sprint 5 requires stateful reconnection, which brings back the automatic reconnect that was dropped in Sprint 1, in a smaller form: the player re-runs the client and types the same name. The spec was changed to match: the blueprint got `CONNECT` step 4, two server messages (`PLAYER_DISCONNECTED`, `STATE_RESUME`), the Reconnection part of #5, and the 60 s grace timer. The FSM got the `WAITING_FOR_RECONNECT` state, with its Mermaid Live link regenerated, and the concurrency design got 2.8. The standing prompt lists the new messages, state, and timer, and says that a dropped connection is held, not lost, in placement and turns. No client message type and no error code was added, so `validate.py` did not change. One client behavior changed: Ctrl+C no longer sends `DISCONNECT`, so it counts as a dropped connection (and is held) instead of a quit.
+
+**Checks run during Sprint 5.**
+
+- **The `STATE_RESUME` example is generated, not typed.** `game.py` was given the `PLACE_FLEET` example's fleet, the wire example's fleet for `Player_2`, and the five shots behind the `STATE_UPDATE` example, and its `resume_view()` output is the example in #2. Its `your_board` and `tracking_grid` match the `STATE_UPDATE` example exactly, and the refactored `state_view()` still frames that `STATE_UPDATE` to 549 bytes, so pulling it out of `broadcast_state()` changed nothing on the wire.
+- **Real sockets on localhost, end to end.** The server and six client processes were run with input typed by a script, with 7 pass/fail checks: the active player killed mid-game and back after 3 s with all 6 shots, the same ID, and the turn prompt; the waiting player killed while the opponent sat at his prompt, the opponent's shot during the pause rejected with `WRONG_PHASE` and accepted after `STATE_RESUME` (not `ALREADY_FIRED`); a 3rd client turned away with `ROOM_FULL` during the pause; no reconnect, with a countdown every 10 s and a forfeit at 60 s; a drop during fleet placement, with the placement prompt back after `STATE_RESUME`; and a typed `quit` still ending the game at once. On Windows, killing a client process showed up on the server as `ConnectionResetError`.
+- **`tools/wire_example.py`** still passes after the blueprint edits and the rename.

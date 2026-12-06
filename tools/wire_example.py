@@ -1,4 +1,4 @@
-"""Build and check the back-to-back wire example in docs/protocol_blueprint.md (#6).
+"""Build and check the back-to-back wire example in docs/sprint_1_protocol.md (#6).
 
 Serializes the four messages the server sends to Player_2 during game setup,
 using the exact call from the framing rule, then prints the raw stream and the
@@ -13,7 +13,7 @@ import re
 import sys
 from pathlib import Path
 
-BLUEPRINT = Path(__file__).resolve().parent.parent / "docs" / "protocol_blueprint.md"
+BLUEPRINT = Path(__file__).resolve().parent.parent / "docs" / "sprint_1_protocol.md"
 SECTION = "### Back-to-Back Messages on the Wire Example"
 
 

@@ -20,11 +20,11 @@ You are the only AI assistant on this project: a two-player console Battleship
 game over TCP, written in Python, for CS 457.
 
 THE SPECIFICATION
-- docs/protocol_blueprint.md is the single source of truth.
-  docs/fsm_specification.md is the server state machine and must agree with it.
-  docs/concurrency_design.md is the server's concurrency design and must
+- docs/sprint_1_protocol.md is the single source of truth.
+  docs/sprint_1_fsm.md is the server state machine and must agree with it.
+  docs/sprint_2_concurrency.md is the server's concurrency design and must
   agree with both.
-  sow_template_LH.md follows the blueprint.
+  sprint_0_sow.md follows the blueprint.
 - Before writing anything, read the blueprint sections the task touches, and
   name them in your answer (e.g. "implements #6, The Receiver Algorithm").
 - You implement the spec. You never change it to fit the code. If the code
@@ -46,13 +46,14 @@ THE PROTOCOL IN SHORT (the blueprint has the full schema)
 - Message types (#2), and no others:
     Client -> Server: CONNECT, PLACE_FLEET, MOVE, DISCONNECT
     Server -> Client: LOBBY_WAIT, GAME_START, FLEET_ACCEPTED, STATE_UPDATE,
-                      ERROR, GAME_OVER
+                      ERROR, GAME_OVER, PLAYER_DISCONNECTED, STATE_RESUME
 - Error codes (#3), and no others: MALFORMED, FRAME_TOO_LARGE,
   VERSION_MISMATCH, ROOM_FULL, WRONG_PHASE, INVALID_PLACEMENT, OUT_OF_TURN,
   INVALID_COORD, ALREADY_FIRED. Shape checks (MALFORMED) run before game rules.
   A rejected message changes no state.
-- Server states (fsm_specification.md): INIT, WAITING_FOR_PLAYERS, GAME_START,
-  FLEET_PLACEMENT, PLAYER_TURN, EVALUATE_MOVE, CHECK_WIN, GAME_OVER, CLEANUP.
+- Server states (sprint_1_fsm.md): INIT, WAITING_FOR_PLAYERS, GAME_START,
+  FLEET_PLACEMENT, PLAYER_TURN, EVALUATE_MOVE, CHECK_WIN,
+  WAITING_FOR_RECONNECT, GAME_OVER, CLEANUP.
   Only the transitions in the diagram exist.
 - The server is the only authority. It alone holds the boards and
   active_player, checks every player_id against the socket it arrived on, and
@@ -60,7 +61,7 @@ THE PROTOCOL IN SHORT (the blueprint has the full schema)
 - Every way a game can end is in the #5 table, including the 500 s timeouts
   and the 64 KB buffer caps. Do not invent other endings.
 - Timers (#5 Timeouts), and no others: 500 s placement and turn, 10 s game
-  over, 30 s connect.
+  over, 30 s connect, 60 s reconnection grace.
 
 CODE RULES
 - Server: one thread, selectors.DefaultSelector, non-blocking sockets, and
@@ -73,7 +74,9 @@ CODE RULES
 - No generic socket boilerplate. Every function maps to a named message type,
   error code, FSM state, or blueprint section, and a comment says which.
 - b"" (EOF), ConnectionResetError, ConnectionAbortedError, and BrokenPipeError
-  mean the player is lost (#7). BlockingIOError is not a disconnect.
+  mean the player dropped (#7). In placement or turns the seat is held 60 s
+  for a reconnect (#5, Reconnection); anywhere else the player is lost.
+  BlockingIOError is not a disconnect.
 - Nothing is queued to a connection that is closing (#7). A closing socket is
   still read, but the bytes are thrown away (#5).
 - Keep each piece small enough for me to explain line by line. Code I cannot
@@ -91,14 +94,17 @@ HOW WE WORK
 
 ## Where things live
 
-- `docs/protocol_blueprint.md` (single source of truth), `docs/fsm_specification.md`, `docs/ai_prompts.md`: the Sprint 1 deliverables.
-- `docs/concurrency_design.md`: the Sprint 2 deliverable (concurrency model, connection lifecycle, thread safety, score broadcast, move sequence diagram).
+- `docs/sprint_1_protocol.md` (single source of truth), `docs/sprint_1_fsm.md`, `docs/ai_prompts.md`: the Sprint 1 deliverables.
+- `docs/sprint_2_concurrency.md`: the Sprint 2 deliverable (concurrency model, connection lifecycle, thread safety, score broadcast, move sequence diagram).
 - `server.py` (event loop, sockets, CLI), `client.py` (CLI, DNS, UI), `game.py` (FSM and rules), `validate.py` (MALFORMED), `framing.py` (envelope and #6 framing): the Sprint 3 code. `docs/sprint3_execution_log.md` is the Sprint 3 run log.
+- `sprint_0_sow.md`: the Statement of Work. The design docs were renamed in Sprint 5 to the names the final submission requires (`protocol_blueprint.md` -> `sprint_1_protocol.md`, `fsm_specification.md` -> `sprint_1_fsm.md`, `concurrency_design.md` -> `sprint_2_concurrency.md`, `sow_template_LH.md` -> `sprint_0_sow.md`).
+- `sprint4/`: the Sprint 4 network report, CML topology export, and DNS capture.
+- `sprint5/`: the Sprint 5 combined report (`sprint_5_report.md`), the degraded network capture, and screenshots. Stateful reconnection (blueprint #5 Reconnection, FSM `WAITING_FOR_RECONNECT`) is in `game.py`, with `server.py` calling `player_dropped` for EOF, reset, abort, and broken pipe.
 - `tools/`: scripts that check the docs against real serialization.
-- `hidden/` (gitignored, local only): `sprint3todo.md` is the live Sprint 3 to-do list and records decisions already made (`sprint2todo.md` is the finished Sprint 2 list). (`sprint1.md` and `todo_list.md` from Sprint 1 are no longer on disk.) Check it before asking about something that may already be settled.
+- `hidden/` (gitignored, local only): `sprint5todo.md` is the live Sprint 5 runbook (CML impairment, capture, video). `sprint3todo.md` is the Sprint 3 to-do list and records decisions already made (`sprint2todo.md` is the finished Sprint 2 list). (`sprint1.md` and `todo_list.md` from Sprint 1 are no longer on disk.) Check it before asking about something that may already be settled.
 
 ## Deliverable conventions
 
 - Commit Markdown only for the design docs (no PDFs).
-- Draw the FSM in Mermaid `stateDiagram-v2`. Avoid `#`, `;`, `{` and `}` in transition labels, and check that it renders on GitHub. If the diagram changes, regenerate the Mermaid Live link in `docs/fsm_specification.md`.
-- The same rules apply to the two diagrams in `docs/concurrency_design.md` (the socket lifecycle and the move `sequenceDiagram`). Check them with `npx -y @mermaid-js/mermaid-cli@11` and regenerate their Mermaid Live links when they change.
+- Draw the FSM in Mermaid `stateDiagram-v2`. Avoid `#`, `;`, `{` and `}` in transition labels, and check that it renders on GitHub. If the diagram changes, regenerate the Mermaid Live link in `docs/sprint_1_fsm.md`.
+- The same rules apply to the two diagrams in `docs/sprint_2_concurrency.md` (the socket lifecycle and the move `sequenceDiagram`). Check them with `npx -y @mermaid-js/mermaid-cli@11` and regenerate their Mermaid Live links when they change.

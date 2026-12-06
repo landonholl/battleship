@@ -31,6 +31,7 @@ Unknown fields are ignored by the receiver so that hopefully the schema can grow
 - An ID belongs to one connection for one game. It is wiped when that player disconnects, or when the game ends and the server closes both connections (see #5), so ID assignment is done again for every game.
 - Outside the lobby, a wiped ID does not free its seat. Once the game has started, both seats stay taken until `CLEANUP` frees them, so a 3rd client gets `ROOM_FULL` even after one player has left.
 - A game cannot start until both players have been assigned an ID.
+- **Reconnection (added in Sprint 5).** There is one case where an ID outlives its connection. If a seated player's connection drops during fleet placement or turns (#5 rows 3 and 4), the ID is not wiped. The server holds the seat for 60 s, and a new connection whose `CONNECT` carries the same `display_name` gets the same ID back, in `STATE_RESUME` instead of `LOBBY_WAIT` (#5, Reconnection).
 
 ### Player ID Validation
 
@@ -61,9 +62,10 @@ The server checks `player_id` on all client messages before acting on it:
 1. If `player_id` is not `null`, reply `ERROR` (`MALFORMED`).
 2. If this socket already has an assigned ID (like a second `CONNECT` on the same connection), reply `ERROR` (`WRONG_PHASE`). A client sends `CONNECT` once per connection.
 3. If `version` is not a version the server speaks, reply `ERROR` (`VERSION_MISMATCH`) and close the connection.
-4. If the room has an open slot, assign the next ID in join order (`Player_1`, then `Player_2`), store the display name, and reply with `LOBBY_WAIT`.
-5. Once both IDs are assigned, send `GAME_START` to both players.
-6. If both slots are already taken, reply `ERROR` (`ROOM_FULL`), do not assign an ID, and close the connection.
+4. If the server is holding a seat for a dropped player (`WAITING_FOR_RECONNECT`) and `display_name` is that player's `display_name`, attach this connection to the held seat: it gets the held player's ID, and both players get `STATE_RESUME` (#5, Reconnection). Any other `display_name` falls through to step 7.
+5. If the room has an open slot, assign the next ID in join order (`Player_1`, then `Player_2`), store the display name, and reply with `LOBBY_WAIT`.
+6. Once both IDs are assigned, send `GAME_START` to both players.
+7. If both slots are already taken, reply `ERROR` (`ROOM_FULL`), do not assign an ID, and close the connection.
 
 ```json
 {
@@ -294,7 +296,7 @@ A rejected `MOVE` changes no game state and does not use up the turn, so the pla
 - **Purpose:** Tells a player the current state of the game. The server builds a separate view for each player and sends it only to that player. It is never broadcast identically, and a player never receives the opponent's ship positions.
 - **When it is sent:** once when turns begin (after both fleets are placed), and after every valid shot that does not end the game. A shot that ends the game gets `GAME_OVER` instead.
 
-There is no `phase` field. The message type already tells the client which phase it is in: `GAME_START` means fleet placement, `FLEET_ACCEPTED` means this player's fleet is placed and final, `STATE_UPDATE` means turns, and `GAME_OVER` means the game is over.
+There is no `phase` field. The message type already tells the client which phase it is in: `GAME_START` means fleet placement, `FLEET_ACCEPTED` means this player's fleet is placed and final, `STATE_UPDATE` means turns, and `GAME_OVER` means the game is over. The one exception is `STATE_RESUME` (below), which can arrive in either phase, so it carries `phase`.
 
 **Payload:**
 
@@ -495,7 +497,8 @@ The example below is `Player_1`'s view after sinking `Player_2`'s whole fleet in
 ### `DISCONNECT`
 
 - **Direction:** Client -> Server
-- **Purpose:** The player is quitting on purpose. Sending `DISCONNECT` before closing the socket lets the server tell a quit apart from a crash or network drop. The opponent sees `OPPONENT_DISCONNECTED` either way.
+- **Purpose:** The player is quitting on purpose. Sending `DISCONNECT` before closing the socket lets the server tell a quit apart from a crash or network drop. Since Sprint 5 that difference matters: a quit ends the game at once, while a crash or drop gets a 60 s grace period to reconnect (#5, Reconnection).
+- **When the client sends it:** only when the player types `quit`. Ctrl+C, a closed terminal, or a killed process sends no `DISCONNECT`, so the server sees a dropped connection (#5 row 3 or 4) and holds the seat.
 
 **Payload:** empty object `{}`. No fields.
 
@@ -521,6 +524,119 @@ A client that has not been assigned an ID yet does not send `DISCONNECT`, since 
 }
 ```
 
+### `PLAYER_DISCONNECTED`
+
+- **Direction:** Server -> the player still connected
+- **Purpose:** Added in Sprint 5. The opponent's connection dropped (#5 row 3 or 4) during fleet placement or turns, and the server is holding the opponent's seat while they reconnect (#5, Reconnection). Without it, the remaining player would just see nothing happen and not know why.
+
+**Payload:**
+
+| Field          | Type    | Required | Description |
+| -------------- | ------- | -------- | ----------- |
+| `player_id`    | string  | yes      | The ID of the player whose connection dropped |
+| `grace_period` | integer | yes      | How many seconds the server holds the seat. Always `60` |
+
+**Client handling:**
+
+1. Show that the opponent lost their connection and that the server is waiting up to `grace_period` seconds for them.
+2. Keep reading. The next message is `STATE_RESUME` if the opponent comes back, or `GAME_OVER` (`OPPONENT_DISCONNECTED`) if the grace period runs out. A `PLACE_FLEET` or `MOVE` sent before then gets `ERROR` (`WRONG_PHASE`), which changes nothing (#3).
+
+```json
+{
+  "msg_type": "PLAYER_DISCONNECTED",
+  "player_id": "SERVER",
+  "payload": {
+    "player_id": "Player_1",
+    "grace_period": 60
+  },
+  "timestamp": 1727000035
+}
+```
+
+### `STATE_RESUME`
+
+- **Direction:** Server -> both clients
+- **Purpose:** Added in Sprint 5. A dropped player came back within the grace period (`CONNECT` step 4), so the game picks up exactly where it stopped. It goes to both players in the same event-loop step, each with their own view, like `STATE_UPDATE`.
+- **Why it carries so much:** the player who came back is running a brand new client process. It never saw `LOBBY_WAIT` or `GAME_START`, so `STATE_RESUME` carries everything those gave it (its ID, the opponent's name, the board size, the fleet) plus every field of `STATE_UPDATE`. The client needs nothing from before the drop.
+
+**Payload:** every `STATE_UPDATE` field (same meaning, same encoding), plus:
+
+| Field           | Type             | Required | Description |
+| --------------- | ---------------- | -------- | ----------- |
+| `assigned_id`   | string           | yes      | The receiving player's ID, the same one they had before the drop. The client uses it from now on |
+| `opponent_name` | string           | yes      | As in `GAME_START` |
+| `board_size`    | integer          | yes      | As in `GAME_START` |
+| `fleet`         | array of objects | yes      | As in `GAME_START` |
+| `phase`         | string           | yes      | `"FLEET_PLACEMENT"` or `"PLAYER_TURN"`: the state the game returns to |
+| `fleet_placed`  | boolean          | yes      | `true` if the server already stored this player's layout |
+
+In `"FLEET_PLACEMENT"`, `active_player` and `last_shot` are `null`, `shots_fired` is `0`, and a player with no stored layout has an all-water `your_board` and `0` in `ships_remaining`.
+
+**Client handling:**
+
+1. Store `assigned_id`, `opponent_name`, `board_size`, and `fleet`, as for `LOBBY_WAIT` and `GAME_START`.
+2. If `phase` is `"PLAYER_TURN"`, redraw from the `STATE_UPDATE` fields and prompt for a shot if `active_player` is this client's ID.
+3. If `phase` is `"FLEET_PLACEMENT"` and `fleet_placed` is `false`, prompt for the fleet and send `PLACE_FLEET`. If `fleet_placed` is `true`, show the stored fleet and wait for the opponent.
+4. A client that already sent a `PLACE_FLEET` or `MOVE` and has not seen the reply yet does not prompt again in steps 2 and 3. That message crossed `STATE_RESUME` on the wire, and its reply is next.
+
+The example below continues the `STATE_UPDATE` example: `Player_1` (`alice`) dropped after the 5th shot and ran the client again. This is what the new client receives, generated by `game.py` from the same fleets and shots. 821 bytes on the wire, the largest message in the protocol:
+
+```json
+{
+  "msg_type": "STATE_RESUME",
+  "player_id": "SERVER",
+  "payload": {
+    "assigned_id": "Player_1",
+    "opponent_name": "bob",
+    "board_size": 10,
+    "fleet": [
+      { "name": "Carrier",    "length": 5 },
+      { "name": "Battleship", "length": 4 },
+      { "name": "Cruiser",    "length": 3 },
+      { "name": "Submarine",  "length": 3 },
+      { "name": "Destroyer",  "length": 2 }
+    ],
+    "phase": "PLAYER_TURN",
+    "fleet_placed": true,
+    "active_player": "Player_2",
+    "your_board": [
+      "SSSSS.....",
+      "..........",
+      "...S......",
+      "...S......",
+      "...X......",
+      "...S.....O",
+      ".....SSS..",
+      ".S........",
+      ".S........",
+      ".S......SS"
+    ],
+    "tracking_grid": [
+      "..........",
+      "......X...",
+      "..........",
+      ".....O....",
+      "..........",
+      "..........",
+      "..........",
+      "..........",
+      "........O.",
+      ".........."
+    ],
+    "last_shot": {
+      "shooter": "Player_1",
+      "row": 1,
+      "col": 6,
+      "result": "HIT",
+      "ship_sunk": null
+    },
+    "ships_remaining": { "Player_1": 5, "Player_2": 5 },
+    "shots_fired": 5
+  },
+  "timestamp": 1727000045
+}
+```
+
 ---
 
 ## 3. Error Codes
@@ -534,11 +650,11 @@ The shape checks behind `MALFORMED` run first, before any game rule is checked.
 
 | Code                | Sent in response to | Condition                                                                                                      | Connection after |
 | ------------------- | ------------------- | -------------------------------------------------------------------------------------------------------------- | ---------------- |
-| `MALFORMED`         | any message         | Invalid JSON; a missing or wrong-type envelope or payload field (including a boolean, float, or string where an integer is required, see #1); a `null` `player_id` on anything but `CONNECT`; a non-null `player_id` on `CONNECT`; a `player_id` that does not match the socket; an unknown `msg_type`; or a server-only type (`LOBBY_WAIT`, `GAME_START`, `FLEET_ACCEPTED`, `STATE_UPDATE`, `ERROR`, `GAME_OVER`) sent by a client | stays open       |
+| `MALFORMED`         | any message         | Invalid JSON; a missing or wrong-type envelope or payload field (including a boolean, float, or string where an integer is required, see #1); a `null` `player_id` on anything but `CONNECT`; a non-null `player_id` on `CONNECT`; a `player_id` that does not match the socket; an unknown `msg_type`; or a server-only type (`LOBBY_WAIT`, `GAME_START`, `FLEET_ACCEPTED`, `STATE_UPDATE`, `ERROR`, `GAME_OVER`, `PLAYER_DISCONNECTED`, `STATE_RESUME`) sent by a client | stays open       |
 | `FRAME_TOO_LARGE`   | any message         | More than 64 KB arrived without a newline                                                                      | **closed**       |
 | `VERSION_MISMATCH`  | `CONNECT`           | `version` is not a protocol version the server speaks (currently only `"0.0"`)                                  | **closed**       |
 | `ROOM_FULL`         | `CONNECT`           | Both player slots are already taken                                                                            | **closed**       |
-| `WRONG_PHASE`       | any client message  | The message is not allowed in the current state, e.g. `MOVE` during fleet placement, a second `PLACE_FLEET` after a layout was accepted, or `CONNECT` from a socket that already has an ID | stays open       |
+| `WRONG_PHASE`       | any client message  | The message is not allowed in the current state, e.g. `MOVE` during fleet placement, a second `PLACE_FLEET` after a layout was accepted, `CONNECT` from a socket that already has an ID, or any `PLACE_FLEET` or `MOVE` while the game is paused for a reconnection (#5, Reconnection) | stays open       |
 | `INVALID_PLACEMENT` | `PLACE_FLEET`       | A ship is missing, repeated, or unknown; an `orientation` is not `"H"` or `"V"`; a ship runs off the board; or two ships overlap | stays open       |
 | `OUT_OF_TURN`       | `MOVE`              | The sender is not the active player                                                                            | stays open       |
 | `INVALID_COORD`     | `MOVE`              | `row` or `col` is off the board                                                                                | stays open       |
@@ -583,14 +699,40 @@ A game starts at `GAME_START` and ends in exactly one of the ways below. Every g
 | - | ----------------- | -------------------- | ---------------- | -------- | -------- |
 | 1 | **Fleet destroyed:** a valid `MOVE` sinks the defender's last ship (turns only) | Shooter gets `GAME_OVER` (their view), then is closed | Defender gets `GAME_OVER` (their view), then is closed | the shooter | `FLEET_DESTROYED` |
 | 2 | **Graceful quit:** a player sends `DISCONNECT`, then closes (TCP FIN) | Closed, no reply | Gets `GAME_OVER`, then is closed | placement: `null`; turns: the other player (forfeit) | `OPPONENT_DISCONNECTED` |
-| 3 | **Clean close without `DISCONNECT`:** `recv()` returns `b""` (EOF), e.g. the client process exited | Already gone; server closes its side | Gets `GAME_OVER`, then is closed | placement: `null`; turns: the other player (forfeit) | `OPPONENT_DISCONNECTED` |
-| 4 | **Abrupt drop:** `ConnectionResetError` (TCP RST), `BrokenPipeError`, or `ConnectionAbortedError` on a read or write | Already gone; server closes its side | Gets `GAME_OVER`, then is closed | placement: `null`; turns: the other player (forfeit) | `OPPONENT_DISCONNECTED` |
+| 3 | **Clean close without `DISCONNECT`:** `recv()` returns `b""` (EOF), e.g. the client process exited or was stopped with Ctrl+C | Already gone; server closes its side. **Seat held 60 s** (see Reconnection) | Gets `PLAYER_DISCONNECTED`. If the player is not back in 60 s: `GAME_OVER`, then is closed | placement: `null`; turns: the other player (forfeit) | `OPPONENT_DISCONNECTED` |
+| 4 | **Abrupt drop:** `ConnectionResetError` (TCP RST), `BrokenPipeError`, or `ConnectionAbortedError` on a read or write | Already gone; server closes its side. **Seat held 60 s** (see Reconnection) | Gets `PLAYER_DISCONNECTED`. If the player is not back in 60 s: `GAME_OVER`, then is closed | placement: `null`; turns: the other player (forfeit) | `OPPONENT_DISCONNECTED` |
 | 5 | **Timeout:** no valid `PLACE_FLEET` within 500 s of `GAME_START`, or no valid `MOVE` within 500 s of the start of the player's turn (see Timeouts below). Catches silent drops (cut link, power loss) that never produce a FIN or RST | Closed, no message | Gets `GAME_OVER`, then is closed | placement: `null`; turns: the other player (forfeit) | `OPPONENT_DISCONNECTED` |
 | 6 | **Oversized frame:** a seated player sends more than 64 KB without a newline | Gets `ERROR` (`FRAME_TOO_LARGE`), then is closed | Gets `GAME_OVER`, then is closed | placement: `null`; turns: the other player (forfeit) | `OPPONENT_DISCONNECTED` |
 | 7 | **Send buffer overflow:** more than 64 KB of server messages is waiting to be sent to a player because that player is not reading them (see Send Buffer Limit below) | Closed, no message | Gets `GAME_OVER`, then is closed | placement: `null`; turns: the other player (forfeit) | `OPPONENT_DISCONNECTED` |
-| 8 | **Both players lost:** both connections end in any of the ways in rows 2 to 7 (e.g. both time out during placement) | Already gone | Already gone | none recorded | no `GAME_OVER` is sent |
+| 8 | **Both players lost:** both connections end in any of the ways in rows 2 to 7 (e.g. both time out during placement), including the remaining player being lost while the other player's seat is held | Already gone | Already gone | none recorded | no `GAME_OVER` is sent |
 
-Rows 2 to 7 look the same to the remaining player. The server cannot reliably tell a quit from a crash, so all of them use one `reason`.
+Rows 2 to 7 all end the same way for the remaining player, with one `reason`. The only difference is timing: rows 3 and 4 (a dropped connection, which is usually not the player's choice) get a 60 s grace period first, while rows 2, 5, 6, and 7 (a deliberate quit, a 500 s silence, or a client breaking the buffer limits) end the game at once.
+
+### Reconnection
+
+Added in Sprint 5. A dropped connection does not have to end the game. The server keeps the whole session in memory and gives the player 60 s to come back.
+
+**When a seat is held.** Only when all three are true:
+
+1. The connection ended as in row 3 (EOF) or row 4 (`ConnectionResetError`, `ConnectionAbortedError`, `BrokenPipeError`).
+2. The game is in fleet placement or turns. In the lobby a dropped `Player_1` still just frees the slot, and in `GAME_OVER` the result is already decided.
+3. The other player is still connected. If both are gone, it is row 8.
+
+**What the server does when a player drops** (FSM state `WAITING_FOR_RECONNECT`):
+
+1. Close and unregister the dead socket (#7). It is never used again.
+2. Mark the player `TEMPORARILY_DISCONNECTED`: keep their ID, display name, fleet, and every shot. Nothing in the session is wiped. The game state is held in memory as it was the moment the drop was noticed: both fleets, both players' shots (so every board and `ships_remaining` can be rebuilt), and `active_player`.
+3. Pause the 500 s placement and turn timers, and start the 60 s grace timer.
+4. Send the remaining player `PLAYER_DISCONNECTED`.
+5. While paused, a `PLACE_FLEET` or `MOVE` from the remaining player gets `ERROR` (`WRONG_PHASE`) and changes nothing. A `CONNECT` with any other `display_name` gets `ROOM_FULL`, as before.
+
+**The re-connection handshake.** The player runs the client again (`python3 client.py -i server.holland.edu -p 5000`) and types the same display name. That is an ordinary `CONNECT` with `player_id: null`. The server sees that a seat is held for that `display_name` (`CONNECT` step 4), attaches the new socket to the held seat, gives it the same ID, restarts the paused 500 s timers from the beginning, returns to the state it paused in, and sends `STATE_RESUME` to both players. The game continues with the same boards, the same scores, and the same player to move.
+
+**If the player does not come back in 60 s,** the hold ends as rows 3 and 4 always did before Sprint 5: the remaining player gets `GAME_OVER` (`OPPONENT_DISCONNECTED`), winning by forfeit in turns or with `winner: null` in placement, and the server runs `CLEANUP`.
+
+**Why the display name and not a secret token.** The assignment asks for a player to rejoin by re-running the client with their alias. A restarted client has no memory, so a token would have to be saved to a file or typed in. The name is already typed at every start, and the risk is small: a name only matches during the 60 s while that seat is held, and only the held player's name matches. A token is the better design if this were played over the internet, and it is listed as future work in the Sprint 5 report.
+
+**What the remaining player's client sees:** `PLAYER_DISCONNECTED`, then possibly an `ERROR` (`WRONG_PHASE`) for a shot fired during the pause, then `STATE_RESUME` with the turn prompt back.
 
 ### Not a game end
 
@@ -615,7 +757,7 @@ Rows 2 to 7 look the same to the remaining player. The server cannot reliably te
 
 ### Timeouts
 
-A dead link with no FIN or RST looks like a slow player. Without a deadline the server would wait on that player forever and the opponent would be stuck. So the server gives each player a 500 second deadline whenever the game is waiting on them, itself a 10 second deadline to finish sending the last messages of a game, and every new connection a 30 second deadline to send its `CONNECT`.
+A dead link with no FIN or RST looks like a slow player. Without a deadline the server would wait on that player forever and the opponent would be stuck. So the server gives each player a 500 second deadline whenever the game is waiting on them, itself a 10 second deadline to finish sending the last messages of a game, and every new connection a 30 second deadline to send its `CONNECT`. Since Sprint 5 there is also a 60 second grace deadline for a dropped player to reconnect.
 
 | Timer | Starts | Stopped by | Not stopped or reset by |
 | ----- | ------ | ---------- | ----------------------- |
@@ -623,6 +765,10 @@ A dead link with no FIN or RST looks like a slow player. Without a deadline the 
 | **Turn** (active player only) | When a turn begins, Ex: the `STATE_UPDATE` naming that player as `active_player` is sent | A valid `MOVE` from the active player | A rejected `MOVE` (`INVALID_COORD`, `ALREADY_FIRED`, `MALFORMED`) |
 | **Game over** (one, for the `GAME_OVER` state) | When the server enters `GAME_OVER` | Both client sockets being closed | Anything a client sends (it is read and thrown away) |
 | **Connect** (one per connection without a seat) | When the server accepts the connection | That connection's `CONNECT` being accepted (it gets a seat) | A rejected `CONNECT` (`MALFORMED`, or `VERSION_MISMATCH` and `ROOM_FULL`, which close the connection once the `ERROR` is sent), or any other message |
+| **Grace** (one, for the `WAITING_FOR_RECONNECT` state) | When a seat is held after a dropped connection (see Reconnection) | A `CONNECT` with the held player's `display_name` (`STATE_RESUME`) | Any message from the remaining player (`WRONG_PHASE`), or a `CONNECT` with another name (`ROOM_FULL`) |
+
+- While the grace timer runs, the placement and turn timers are paused. On `STATE_RESUME` they start over at 500 s, since the time spent reconnecting was not the player thinking.
+- When the grace timer reaches 60 s, the held player is lost for good: rows 3 and 4 of the table above, with `GAME_OVER` to the remaining player.
 
 - When a placement or turn timer reaches 500 s, the server treats that player as disconnected: row 5 of the table above. Its socket is closed with no message and the opponent gets `GAME_OVER` (`OPPONENT_DISCONNECTED`).
 - When the game over timer reaches 10 s, every client socket still open is closed and its unsent bytes are dropped, and the server runs `CLEANUP`. A client that is reading gets its `GAME_OVER` in milliseconds, so this only catches a client that has stopped reading. Without it, that client's full OS buffer would keep its `GAME_OVER` from ever being sent, the server would stay in `GAME_OVER` forever, and no new game could start. It is not a new way for a game to end: the game is already over, and the result was already decided.
@@ -638,7 +784,7 @@ A dead link with no FIN or RST looks like a slow player. Without a deadline the 
 
 **The rule.** Each connection's send buffer is capped at 64 KB. This is the same limit as the receive buffer. Every time the server adds a message to a send buffer, it checks the buffer size. If it is over 64 KB, that player is lost (row 7 of the table above): the buffer is discarded, the socket is closed with no message, and the opponent gets `GAME_OVER` (`OPPONENT_DISCONNECTED`). No `ERROR` is sent, because the client is not reading. An unseated client that hits the cap is just closed, and the game is not affected.
 
-**Why a normal client should NOT trigger it.** The largest message in this protocol is a `STATE_UPDATE`, about 550 bytes on the wire. A client that reads normally has at most a few messages waiting at any moment, around 1 KB. Reaching 64 KB takes more than 100 messages left unread, which only happens if the client has stopped reading on purpose or by a bug or something strange.
+**Why a normal client should NOT trigger it.** The largest message in this protocol is a `STATE_RESUME`, 821 bytes on the wire, and the largest one sent every turn is a `STATE_UPDATE`, about 550 bytes. A client that reads normally has at most a few messages waiting at any moment, around 1 KB. Reaching 64 KB takes more than 100 messages left unread, which only happens if the client has stopped reading on purpose or by a bug or something strange.
 
 ---
 
@@ -867,7 +1013,7 @@ This is how a receiver turns the byte stream into messages. It is the same algor
 | A bad frame never desyncs the stream | Its `0x0A` is removed along with it, so the next frame starts right after that `0x0A` |
 | The 64 KB cap applies only to the leftover bytes | A complete message has already been split off, so it should never trigger `FRAME_TOO_LARGE` |
 
-**Python sketch (this is the initial iteration)** Standard library only. `FrameBuffer` owns one connection's receive buffer. `feed()` does steps 4 to 6 and returns the complete messages in arrival order. `on_readable()` shows how a read handler calls `recv()` and `feed()`. `conn` is the per-connection object on `key.data`: `conn.frames` is its `FrameBuffer`, and `conn.closing` becomes true once the connection is being closed or the game has ended. The helpers `send_error` and `dispatch` stand in for the dispatcher. `trigger_state_transition("CLIENT_DISCONNECTED", conn)` is the state machine's "player lost" event (`fsm_specification.md` #3), named after the assignment's example. It closes the lost player's socket right away and drops its buffers, except that an `ERROR` already queued for it (`FRAME_TOO_LARGE`) is sent first, and it ends the game for the opponent as the #5 table says.
+**Python sketch (this is the initial iteration)** Standard library only. `FrameBuffer` owns one connection's receive buffer. `feed()` does steps 4 to 6 and returns the complete messages in arrival order. `on_readable()` shows how a read handler calls `recv()` and `feed()`. `conn` is the per-connection object on `key.data`: `conn.frames` is its `FrameBuffer`, and `conn.closing` becomes true once the connection is being closed or the game has ended. The helpers `send_error` and `dispatch` stand in for the dispatcher. `trigger_state_transition("CLIENT_DISCONNECTED", conn)` is the state machine's "player lost" event (`sprint_1_fsm.md` #3), named after the assignment's example. It closes the lost player's socket right away and drops its buffers, except that an `ERROR` already queued for it (`FRAME_TOO_LARGE`) is sent first, and it ends the game for the opponent as the #5 table says.
 
 ```python
 import json
@@ -1024,7 +1170,7 @@ A `DISCONNECT` message is handled not handled here, it is handled in the dispatc
 
 ### Every Termination, Mapped to the State Machine
 
-Every case above ends in the same place in the state machine: the player is lost. What happens next depends only on the state, as `fsm_specification.md` #3 shows.
+Every case above ends in the same place in the state machine: the player is lost. What happens next depends only on the state, as `sprint_1_fsm.md` #3 shows.
 
 | Termination | Detected by | #5 row |
 | ----------- | ----------- | ------ |
@@ -1038,7 +1184,10 @@ Every case above ends in the same place in the state machine: the player is lost
 | State when the player is lost | Transition |
 | ----------------------------- | ---------- |
 | `WAITING_FOR_PLAYERS` | Stays in `WAITING_FOR_PLAYERS`. The ID is wiped and the slot is freed. No game timer runs here for a seated player, so a silent drop in the lobby is only noticed if a later write to that socket fails |
-| `FLEET_PLACEMENT` | `GAME_OVER` to the other player with `winner: null`, then `CLEANUP` |
-| `PLAYER_TURN` | `GAME_OVER` to the other player, who wins by forfeit, then `CLEANUP` |
+| `FLEET_PLACEMENT` | Clean close or abrupt drop (rows 3, 4): `WAITING_FOR_RECONNECT`, seat held 60 s (#5, Reconnection). Anything else: `GAME_OVER` to the other player with `winner: null`, then `CLEANUP` |
+| `PLAYER_TURN` | Clean close or abrupt drop (rows 3, 4): `WAITING_FOR_RECONNECT`, seat held 60 s. Anything else: `GAME_OVER` to the other player, who wins by forfeit, then `CLEANUP` |
+| `WAITING_FOR_RECONNECT` | The remaining player is lost too: straight to `CLEANUP`, nothing sent (row 8) |
 | `GAME_OVER` | That socket is closed. `GAME_OVER` still moves on to `CLEANUP` |
 | Both players at once | Straight to `CLEANUP`, nothing sent |
+
+**In Sprint 5 code**, the read and write handlers above call `player_dropped(conn, how)` instead of going straight to the "player lost" event for rows 3 and 4. It logs which one it was (`recv() returned b'' (EOF)` or `caught ConnectionResetError`, and so on) and either holds the seat or does the same "player lost" transition as before. `DISCONNECT`, the 500 s timers, and both 64 KB caps still go straight to "player lost".

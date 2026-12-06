@@ -1,16 +1,17 @@
-"""Server game logic: the state machine in docs/fsm_specification.md.
+"""Server game logic: the state machine in docs/sprint_1_fsm.md.
 
 Implements blueprint #2 (each client message's "Server handling" steps),
-#4 (Board Encoding), and #5 (Game End and Cleanup, Timeouts). It only sees
-messages that already passed validate.py, and it never touches a socket:
-every send and close goes through the server object passed in as `net`
+#4 (Board Encoding), and #5 (Game End and Cleanup, Reconnection, Timeouts).
+It only sees messages that already passed validate.py, and it never touches a
+socket: every send and close goes through the server object passed in as `net`
 (server.py), which owns the selector and the send buffers.
 
 Only two things are stored per game: each player's fleet and each player's
 fired-at cells. Every board, count, and score is computed from them when a
-message is built (concurrency_design.md 4.1), so they can never disagree.
+message is built (sprint_2_concurrency.md 4.1), so they can never disagree.
 """
 
+import math
 import time
 
 from framing import build_message
@@ -29,6 +30,7 @@ PLAYER_IDS = ("Player_1", "Player_2")  # blueprint #1, Player ID Assignment
 PLACEMENT_TIMEOUT = 500                # blueprint #5, Timeouts (seconds)
 TURN_TIMEOUT = 500
 GAME_OVER_TIMEOUT = 10
+GRACE_PERIOD = 60                      # blueprint #5, Reconnection (seconds)
 
 # Human readable text for each error code (blueprint #3).
 ERROR_TEXT = {
@@ -91,7 +93,7 @@ def check_layout(ships):
 
 
 class Game:
-    """One game session and the FSM state (fsm_specification.md #4)."""
+    """One game session and the FSM state (sprint_1_fsm.md #4)."""
 
     def __init__(self, net):
         self.net = net          # server.py: queue_message, close_now, is_open
@@ -108,6 +110,10 @@ class Game:
         self.placement_started = {}     # player_id -> placement timer start
         self.turn_started = None        # active player's turn timer start
         self.game_over_at = None        # 10 s game over timer start
+        self.away = None                # player_id whose seat is held (#5)
+        self.away_since = None          # 60 s grace timer start
+        self.paused_state = None        # FLEET_PLACEMENT or PLAYER_TURN
+        self.grace_logged = None        # last 10 s countdown step logged
 
     def transition(self, new_state):
         """Move the FSM and log it, so the console shows every transition."""
@@ -137,6 +143,14 @@ class Game:
         """A player the server can still send GAME_OVER to (#5)."""
         return self.net.is_open(conn) and not conn.closing
 
+    def send_wrong_phase(self, conn, rejected_type):
+        """WRONG_PHASE (#3). While a seat is held, say why (#5)."""
+        text = None
+        if self.state == "WAITING_FOR_RECONNECT":
+            text = (f"The game is paused while {self.away} reconnects. "
+                    "You will be asked again when it resumes.")
+        self.send_error(conn, "WRONG_PHASE", rejected_type, text)
+
     # ----- dispatch (blueprint #2, "Server handling") -----
 
     def handle(self, conn, message):
@@ -150,7 +164,7 @@ class Game:
         handlers[message["msg_type"]](conn, message["payload"])
 
     def on_connect(self, conn, payload):
-        """CONNECT steps 2 to 6 (#2). Step 1 (player_id null) is validate's."""
+        """CONNECT steps 2 to 7 (#2). Step 1 (player_id null) is validate's."""
         if conn.player_id is not None:                 # step 2
             self.send_error(conn, "WRONG_PHASE", "CONNECT",
                             "You already have a seat in this game.")
@@ -158,10 +172,14 @@ class Game:
         if payload["version"] != VERSION:              # step 3
             self.reject_and_close(conn, "VERSION_MISMATCH")
             return
-        if self.state != "WAITING_FOR_PLAYERS" or len(self.seats) == 2:
-            self.reject_and_close(conn, "ROOM_FULL")   # step 6
+        if self.state == "WAITING_FOR_RECONNECT" and \
+                payload["display_name"] == self.names[self.away]:
+            self.resume(conn)                          # step 4
             return
-        # Step 4: the next seat in join order. Only Player_1 can be seated
+        if self.state != "WAITING_FOR_PLAYERS" or len(self.seats) == 2:
+            self.reject_and_close(conn, "ROOM_FULL")   # step 7
+            return
+        # Step 5: the next seat in join order. Only Player_1 can be seated
         # in the lobby, so a freed seat is always Player_1's.
         player_id = "Player_1" if "Player_1" not in self.seats else "Player_2"
         conn.player_id = player_id
@@ -170,7 +188,7 @@ class Game:
         log(f"{conn.label()} joined as {payload['display_name']}")
         self.send(conn, "LOBBY_WAIT", {"assigned_id": player_id,
                                        "players_connected": len(self.seats)})
-        if len(self.seats) == 2:                       # step 5
+        if len(self.seats) == 2:                       # step 6
             self.start_game()
 
     def start_game(self):
@@ -190,7 +208,7 @@ class Game:
         """PLACE_FLEET steps 1 to 5 (#2), FSM FLEET_PLACEMENT."""
         pid = conn.player_id
         if self.state != "FLEET_PLACEMENT" or pid in self.fleets:   # step 1
-            self.send_error(conn, "WRONG_PHASE", "PLACE_FLEET")
+            self.send_wrong_phase(conn, "PLACE_FLEET")
             return
         fleet = check_layout(payload["ships"])                      # step 2
         if fleet is None:                                           # step 3
@@ -214,7 +232,7 @@ class Game:
         """MOVE (#2): PLAYER_TURN, EVALUATE_MOVE, CHECK_WIN."""
         pid = conn.player_id
         if self.state != "PLAYER_TURN":                             # check 1
-            self.send_error(conn, "WRONG_PHASE", "MOVE")
+            self.send_wrong_phase(conn, "MOVE")
             return
         if pid != self.active_player:                               # check 2
             self.send_error(conn, "OUT_OF_TURN", "MOVE",
@@ -320,31 +338,124 @@ class Game:
                                   if self.ship_at(other(pid), cell))}
                 for pid in PLAYER_IDS}
 
+    def state_view(self, pid):
+        """STATE_UPDATE payload (#2): one player's own view only."""
+        last_shot = None
+        if self.active_player is not None:     # null in fleet placement
+            shooter = other(self.active_player)
+            if self.fired[shooter]:            # null before any shot
+                row, col = self.fired[shooter][-1]
+                result, sunk = self.last_result(shooter)
+                last_shot = {"shooter": shooter, "row": row, "col": col,
+                             "result": result, "ship_sunk": sunk}
+        return {
+            "active_player": self.active_player,
+            "your_board": self.own_board(pid),
+            "tracking_grid": self.tracking_grid(pid),
+            "last_shot": last_shot,
+            "ships_remaining": {p: self.ships_remaining(p)
+                                for p in PLAYER_IDS},
+            "shots_fired": sum(len(self.fired[p]) for p in PLAYER_IDS),
+        }
+
     def broadcast_state(self):
         """STATE_UPDATE to each player, its own view, in one step (4.2)."""
-        shooter = other(self.active_player)
-        last_shot = None
-        if self.fired[shooter]:                # null before any shot
-            row, col = self.fired[shooter][-1]
-            result, sunk = self.last_result(shooter)
-            last_shot = {"shooter": shooter, "row": row, "col": col,
-                         "result": result, "ship_sunk": sunk}
-        shared = {
-            "active_player": self.active_player,
-            "last_shot": last_shot,
-            "ships_remaining": {pid: self.ships_remaining(pid)
-                                for pid in PLAYER_IDS},
-            "shots_fired": sum(len(self.fired[pid]) for pid in PLAYER_IDS),
-        }
         for pid in PLAYER_IDS:
-            self.send(self.seats[pid], "STATE_UPDATE", {
-                "active_player": shared["active_player"],
-                "your_board": self.own_board(pid),
-                "tracking_grid": self.tracking_grid(pid),
-                "last_shot": shared["last_shot"],
-                "ships_remaining": shared["ships_remaining"],
-                "shots_fired": shared["shots_fired"],
-            })
+            self.send(self.seats[pid], "STATE_UPDATE", self.state_view(pid))
+
+    def resume_view(self, pid):
+        """STATE_RESUME payload (#2): GAME_START's rules plus STATE_UPDATE's
+        view, so a restarted client needs nothing it had before."""
+        view = {
+            "assigned_id": pid,
+            "opponent_name": self.names[other(pid)],
+            "board_size": BOARD_SIZE,
+            "fleet": FLEET,
+            "phase": self.state,
+            "fleet_placed": pid in self.fleets,
+        }
+        view.update(self.state_view(pid))
+        return view
+
+    def held_summary(self, phase):
+        """One log line naming what the server is holding (#5)."""
+        if phase == "FLEET_PLACEMENT":
+            return f"fleet placement, fleets placed: {len(self.fleets)} of 2"
+        shots = sum(len(self.fired[p]) for p in PLAYER_IDS)
+        afloat = ", ".join(f"{p} {self.ships_remaining(p)}"
+                           for p in PLAYER_IDS)
+        return (f"{shots} shots fired, ships afloat {afloat}, "
+                f"{self.active_player} to move")
+
+    # ----- reconnection (#5 Reconnection, FSM WAITING_FOR_RECONNECT) -----
+
+    def player_dropped(self, conn, how):
+        """#5 rows 3 and 4 (EOF, reset, abort, broken pipe), from server.py.
+
+        In placement or turns, with the opponent still connected, the seat
+        is held for GRACE_PERIOD. Anywhere else it is an ordinary lost
+        player (FSM #3).
+        """
+        pid = conn.player_id
+        seated = pid is not None and self.seats.get(pid) is conn
+        if seated:
+            log(f"{pid} dropped in {self.state}: {how}")
+        if seated and self.state in ("FLEET_PLACEMENT", "PLAYER_TURN") \
+                and self.reachable(self.seats[other(pid)]):
+            self.hold_seat(conn)
+        else:
+            self.player_lost(conn)
+
+    def hold_seat(self, conn):
+        """Enter WAITING_FOR_RECONNECT: close the dead socket, keep the
+        session, pause the 500 s timers, tell the opponent (#5)."""
+        pid = conn.player_id
+        self.net.close_now(conn)        # the old socket is never used again
+        self.away = pid
+        self.away_since = time.monotonic()
+        self.paused_state = self.state
+        self.grace_logged = math.ceil(GRACE_PERIOD / 10)
+        self.transition("WAITING_FOR_RECONNECT")
+        log(f"{pid} is TEMPORARILY_DISCONNECTED. Seat held for "
+            f"{GRACE_PERIOD} s, game state kept in memory "
+            f"({self.held_summary(self.paused_state)})")
+        self.send(self.seats[other(pid)], "PLAYER_DISCONNECTED",
+                  {"player_id": pid, "grace_period": GRACE_PERIOD})
+
+    def resume(self, conn):
+        """CONNECT step 4 (#2): reattach the held seat to the new socket,
+        restart the paused timers, STATE_RESUME to both players."""
+        pid, state = self.away, self.paused_state
+        log(f"{pid} ({self.names[pid]}) reconnected from "
+            f"{conn.addr[0]}:{conn.addr[1]} after "
+            f"{time.monotonic() - self.away_since:.0f} s")
+        conn.player_id = pid
+        self.seats[pid] = conn
+        self.away = self.away_since = self.paused_state = None
+        now = time.monotonic()
+        for p in self.placement_started:   # timers start over (#5, Timeouts)
+            self.placement_started[p] = now
+        if state == "PLAYER_TURN":
+            self.turn_started = now
+        self.transition(state)
+        log(f"STATE_RESUME to both players ({self.held_summary(state)})")
+        for p in PLAYER_IDS:
+            self.send(self.seats[p], "STATE_RESUME", self.resume_view(p))
+
+    def check_grace(self, now):
+        """60 s grace timer (#5, Timeouts), with a log line every 10 s."""
+        left = GRACE_PERIOD - (now - self.away_since)
+        if left <= 0:
+            log(f"{self.away} did not reconnect within {GRACE_PERIOD} s")
+            winner = other(self.away) \
+                if self.paused_state == "PLAYER_TURN" else None
+            self.end_game(winner, "OPPONENT_DISCONNECTED")
+            return
+        step = math.ceil(left / 10)
+        if step != self.grace_logged:
+            self.grace_logged = step
+            log(f"waiting for {self.away} to reconnect: {step * 10} s left, "
+                f"state still held ({self.held_summary(self.paused_state)})")
 
     # ----- game end, lost players, cleanup (#5, FSM #3) -----
 
@@ -377,7 +488,7 @@ class Game:
 
         The socket is closed right away and its buffers dropped, except with
         flush=True (FRAME_TOO_LARGE), where the queued ERROR is sent first.
-        Then the game reacts as fsm_specification.md #3 says.
+        Then the game reacts as sprint_1_fsm.md #3 says.
         """
         if not self.net.is_open(conn):
             return
@@ -400,6 +511,8 @@ class Game:
                 self.end_game(winner, "OPPONENT_DISCONNECTED")
             else:
                 self.cleanup()          # both lost: nothing is sent
+        elif self.state == "WAITING_FOR_RECONNECT":
+            self.cleanup()              # the other seat is away: both lost
         # In GAME_OVER, closing the socket is all; on_closed does the rest.
 
     def on_closed(self, conn):
@@ -425,6 +538,9 @@ class Game:
         elif self.state == "PLAYER_TURN":
             if now - self.turn_started >= TURN_TIMEOUT:
                 expired = [self.active_player]
+        elif self.state == "WAITING_FOR_RECONNECT":
+            self.check_grace(now)       # the 500 s timers are paused here
+            return
         elif self.state == "GAME_OVER":
             if now - self.game_over_at >= GAME_OVER_TIMEOUT:
                 log("game over timer ran out: closing what is left")
