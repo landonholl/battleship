@@ -1,15 +1,13 @@
 # Sprint 5 Report: Link Degradation, Stateful Reconnection, and Architecture Retrospective
 
-**Course:** CS 457
-**Written by:** Landon Holland
 **Server hostname:** `server.holland.edu` -> `192.168.20.100`, TCP port 5000
 
-| Deliverable | File |
+| Deliverable(s) | File(s) |
 | ----------- | ---- |
 | This report (Part A and Part B) | `sprint_5_report.md` |
 | Degraded network capture | [sprint_5_degraded_network.pcap](sprint_5_degraded_network.pcap) |
 | Reconnection capture (supporting, also impaired) | [sprint_5_reconnect.pcap](sprint_5_reconnect.pcap) |
-| Video walkthrough | TO FILL (link to `sprint_5_video_walkthrough.mp4`) |
+| Video walkthrough | [YouTube: Sprint 5 video walkthrough](https://youtu.be/LzFo8JAkAl8) |
 | Reconnection code | [server.py](../server.py), [game.py](../game.py), [client.py](../client.py) |
 | Reconnection spec | [Protocol Blueprint](../docs/sprint_1_protocol.md) #5 Reconnection, `PLAYER_DISCONNECTED` and `STATE_RESUME` in #2; [FSM](../docs/sprint_1_fsm.md) `WAITING_FOR_RECONNECT` |
 
@@ -17,11 +15,16 @@
 
 # Part A: Impairment and Stateful Reconnection Testing
 
+## A.0 CML Network Topology
+
+![CML Network Topology showing LH-Client1 and LH-Client2 (players alice and bobert), LH-R1 (network router), and LH-Server (game server)](screenshots/cml_network_topology.png)
+Figure 1: CML Network Topology showing LH-Client1 and LH-Client2 (players alice and bobert), LH-R1 (network router), and LH-Server (game server)
+
 ## A.1 CML Link Condition Parameters
 
-The impairment is on the link between `LH-R1` `Gi0/3` and `LH-Server` `eth0` (Subnet C). Every game packet between either client and the server crosses this link, so one impaired link degrades both players' connections at once.
+The impairment is on the link between `LH-R1` `Gi0/3` and `LH-Server` `eth0`. Every game packet between the client and the server crosses this link, so one impaired link will degrade both player connections at once.
 
-| Parameter | Required | Set to |
+|  | Condition | Set to |
 | --------- | -------- | ------ |
 | Latency | 100 ms to 250 ms RTT | 60 ms each way, measured RTT 93 to 137 ms (avg 114 ms) |
 | Jitter | 20 ms | 20 ms |
@@ -29,6 +32,7 @@ The impairment is on the link between `LH-R1` `Gi0/3` and `LH-Server` `eth0` (Su
 | Bandwidth | | 0 (no limit) |
 
 ![CML Link Condition on the LH-R1 Gi0/3 to LH-Server link](screenshots/cml_link_condition.png)
+Figure 2: CML Link Condition on the LH-R1 Gi0/3 to LH-Server link
 
 **Checking the RTT from a client.** `ping` from `LH-Client1` to the server crosses the impaired link, so it shows the round trip time and loss the game sees:
 
@@ -58,11 +62,12 @@ round-trip min/avg/max = 93.403/114.455/136.558 ms
 ```
 
 ![LH-Client1 ping across the impaired link](screenshots/client1_ping_impaired.png)
+Figure 3: LH-Client1 ping across the impaired link
 
-**What the ping shows.**
+**Ping results**
 
 - **Latency is applied in each direction.** A 60 ms setting gave an average RTT of 114 ms, so CML adds the delay once on the way to the server and once on the way back (60 + 60 = 120 ms, minus a little for the 20 ms jitter averaging out). Without impairment the same ping averaged about 3 to 6 ms (Sprint 4 #5.1).
-- **Jitter spreads the RTT.** The replies range from 93 ms to 137 ms.
+- **Jitter influences the RTT.** The replies range from 93 ms to 137 ms.
 - **Loss compounds over a round trip.** 4 of 20 replies were lost (seq 6, 7, 12, 14), which is 20%. A ping is lost if either the request or the reply is dropped, and with 10% loss each way that happens with probability 1 - 0.9 x 0.9 = 19%. A TCP segment and its ACK are exposed in the same way.
 
 ---
@@ -102,7 +107,8 @@ Wireshark's TCP analysis over the whole capture:
 
 ### A.2.1 TCP Retransmissions (`tcp.analysis.retransmission`)
 
-![Wireshark: tcp.analysis.retransmission](screenshots/wireshark_retransmissions.png)
+![Wireshark: a lost segment (frame 32, previous segment not captured), the duplicate ACK it causes (frame 33), and the retransmission of the lost FLEET_ACCEPTED + STATE_UPDATE (frame 34)](screenshots/wireshark_retransmissions.png)
+Figure 4: Wireshark: a lost segment (frame 32, previous segment not captured), the duplicate ACK it causes (frame 33), and the retransmission of the lost FLEET_ACCEPTED + STATE_UPDATE (frame 34)
 
 The clearest one is the first, at the very start of game 1 on `bobert`'s connection (stream 1). After both fleets were placed, the server wrote `FLEET_ACCEPTED` and the first `STATE_UPDATE` to `bobert` in one step (the coalesced 591 bytes from blueprint #6, Coalescing), then the `STATE_UPDATE` after `alice`'s first shot:
 
@@ -111,13 +117,14 @@ The clearest one is the first, at the very start of game 1 on `bobert`'s connect
 | (not captured) | about 7.3 | server -> `bobert` | 419 | 591 | `FLEET_ACCEPTED` + `STATE_UPDATE`, dropped by the impairment |
 | 32 | 7.585 | server -> `bobert` | 1010 | 549 | The next `STATE_UPDATE` (after `alice` fired at A1). Wireshark flags `[TCP Previous segment not captured]`: bytes 419 to 1009 are missing |
 | 33 | 7.635 | `bobert` -> server | | 0 | `[TCP Dup ACK 21#1]`: `bobert` still acknowledges only up to 419, with a SACK block 1010-1559 saying "I have the segment after the gap" |
-| 34 | 8.010 | server -> `bobert` | 419 | 591 | **`[TCP Retransmission]`** of the lost 591 bytes, 425 ms after the original (Wireshark's RTO field). Follow TCP Stream shows it is `FLEET_ACCEPTED` then `STATE_UPDATE` |
+| 34 | 8.010 | server -> `bobert` | 419 | 591 | **`[TCP Retransmission]`** of the lost 591 bytes. Wireshark gives its RTO as 424.6 ms, measured from frame 32, the last segment it saw before the resend (the original itself was never captured, so its exact send time is unknown). Follow TCP Stream shows it is `FLEET_ACCEPTED` then `STATE_UPDATE` |
 
-So for 425 ms, `bobert`'s client had the second `STATE_UPDATE` in its OS buffer but could not see it: TCP holds back bytes after a gap until the gap is filled. Once frame 34 arrived, the client got all three messages in order, and the game went on as if nothing happened. The other 21 retransmissions follow the same pattern, mostly 300 to 450 ms after the original.
+So for 425 ms, `bobert`'s client had the second `STATE_UPDATE` in its OS buffer but could not see it: TCP holds back bytes after a gap until the gap is filled. Once frame 34 arrived, the client got all three messages in order, and the game went on as if nothing happened. Most of the other 21 retransmissions follow the same pattern, with Wireshark RTO values of 300 to 450 ms.
 
 ### A.2.2 Duplicate ACKs and Out-of-Order Segments (`tcp.analysis.duplicate_ack`, `tcp.analysis.out_of_order`)
 
-![Wireshark: tcp.analysis.duplicate_ack](screenshots/wireshark_duplicate_acks.png)
+![Wireshark: duplicate ACKs (frames 33 and 247, with the SACK block of 247 expanded) and the out-of-order segment that fills the gap (frame 248). 20 packets match: 14 duplicate ACKs and 6 out-of-order](screenshots/wireshark_duplicate_acks.png)
+Figure 5: Wireshark: duplicate ACKs (frames 33 and 247, with the SACK block of 247 expanded) and the out-of-order segment that fills the gap (frame 248). 20 packets match: 14 duplicate ACKs and 6 out-of-order
 
 | Frame | Time (s) | Direction | What it shows |
 | ----- | -------- | --------- | ------------- |
@@ -133,9 +140,10 @@ So for 425 ms, `bobert`'s client had the second `STATE_UPDATE` in its OS buffer 
 
 ### A.2.3 Timeouts and RTT Delays During Message Exchanges
 
-![Wireshark: exponential backoff of the PLAYER_DISCONNECTED retransmissions](screenshots/wireshark_rtt_delay.png)
+![Wireshark: PLAYER_DISCONNECTED retransmitted with exponential backoff (frames 297 to 312) and finally ACKed after 5.02 s (frame 313)](screenshots/wireshark_rtt_delay.png)
+Figure 6: Wireshark: PLAYER_DISCONNECTED retransmitted with exponential backoff (frames 297 to 312) and finally ACKed after 5.02 s (frame 313)
 
-Columns added: `frame.time_delta_displayed` (time since the previous shown packet), `tcp.analysis.ack_rtt` (time from a segment to the ACK that covers it), and `tcp.analysis.rto` (time from the original segment to a retransmission). Filter: `tcp.stream eq 3 && frame.number >= 286 && frame.number <= 319`.
+Columns added: `frame.time_delta_displayed` (time since the previous shown packet), `tcp.analysis.ack_rtt` (time from a segment to the ACK that covers it), and `tcp.analysis.rto` (Wireshark's RTO: time from the last new segment it saw on that connection to the retransmission; here that is frame 294, since the original was not captured). Filter: `tcp.stream eq 3 && frame.number >= 286 && frame.number <= 319`.
 
 **Normal RTT.** Over the whole capture, 391 ACKs give an ACK RTT of 41 ms minimum, **67 ms median**, and 91 ms at the 90th percentile. That is about half of ping's 114 ms in A.1 because Wireshark measures from the capture point, and the tap sits partway along the impaired link, so each measured round trip crosses only one of the two 60 ms delays. Either way it is 10 to 20 times the unimpaired RTT from Sprint 4 (3 to 6 ms), and the 20 ms jitter shows as the spread between minimum and 90th percentile.
 
@@ -147,9 +155,9 @@ Columns added: `frame.time_delta_displayed` (time since the previous shown packe
 | 294 | 42.346 | server -> `bobert` | 6092 | `ERROR` (`WRONG_PHASE`, "The game is paused while Player_1 reconnects"), the reply to the shot `bobert`'s script fired during the pause |
 | 296 | 42.399 | `bobert` -> server | | Dup ACK: has 6092-6312 (the `ERROR`), still missing 5960 |
 | 297 | 42.453 | server -> `bobert` | 5960 | 1st resend of `PLAYER_DISCONNECTED` |
-| 302 | 43.478 | server -> `bobert` | 5960 | **`[TCP Retransmission]`**, RTO 1.13 s after the original |
-| 309 | 44.752 | server -> `bobert` | 5960 | **`[TCP Retransmission]`**, RTO 2.41 s |
-| 312 | 47.317 | server -> `bobert` | 5960 | **`[TCP Retransmission]`**, RTO 4.97 s |
+| 302 | 43.478 | server -> `bobert` | 5960 | **`[TCP Retransmission]`**, RTO 1.13 s (from frame 294) |
+| 309 | 44.752 | server -> `bobert` | 5960 | **`[TCP Retransmission]`**, RTO 2.41 s (from frame 294) |
+| 312 | 47.317 | server -> `bobert` | 5960 | **`[TCP Retransmission]`**, RTO 4.97 s (from frame 294) |
 | 313 | 47.370 | `bobert` -> server | | ACK of everything up to 6312, with a D-SACK for 5960-6091 (he had received one of the copies before, but its ACK was lost). ACK RTT **5.02 s**, the longest in the capture |
 | 314 | 49.108 | server -> `bobert` | 6312 | `bobert`'s `STATE_RESUME` (829 bytes) |
 
@@ -208,7 +216,8 @@ lh-c3:~/battleship$ python3 server.py -p 5000
 
 On the Alpine nodes, Ctrl+C makes the client exit normally, so its OS sends a FIN and the server logs `recv() returned b'' (EOF)` (#5 row 3). A killed process or a reset shows `caught ConnectionResetError` instead (#5 row 4), as in the localhost run in A.3.2. Both are handled the same way. `alice` was back 5 s later, before the first countdown line. In an earlier CML test the rejoin took 17 s, and the server logged `waiting for Player_1 to reconnect: 50 s left, state still held (...)` while it waited.
 
-![Server console during the drop and reconnection](screenshots/reconnect_server.png)
+![LH-Server console: Player_1 dropped (EOF), seat held as TEMPORARILY_DISCONNECTED, reconnected after 5 s, STATE_RESUME to both players](screenshots/reconnect_server.png)
+Figure 7: LH-Server console: Player_1 dropped (EOF), seat held as TEMPORARILY_DISCONNECTED, reconnected after 5 s, STATE_RESUME to both players
 
 **Client 1 (`LH-Client1`): Ctrl+C at her turn, then relaunched with the same name.** It never saw `LOBBY_WAIT` or `GAME_START` on the new connection. Its ID, the opponent's name, the fleet, the score, and the turn all came from one `STATE_RESUME`. The fleet is the same one she placed before the drop ([before](screenshots/reconnect_client1_before.png)):
 
@@ -248,7 +257,8 @@ Score: ships afloat: you 5, bobert 5  |  shots fired this game: 1
 Waiting for bobert (Player_2) to fire...
 ```
 
-![Client 1 relaunched, STATE_RESUME](screenshots/reconnect_client1.png)
+![LH-Client1 relaunched with the same name: STATE_RESUME restores Player_1's fleet, score, and turn](screenshots/reconnect_client1.png)
+Figure 8: LH-Client1 relaunched with the same name: STATE_RESUME restores Player_1's fleet, score, and turn
 
 **Client 2 (`LH-Client2`): notified of the drop, then resumed.** It stayed connected the whole time and got `PLAYER_DISCONNECTED`, then `STATE_RESUME`, and the turn order carried on (alice's B3, then bobert's B8):
 
@@ -273,9 +283,11 @@ Score: ships afloat: you 5, alice 5  |  shots fired this game: 1
 Fire at (e.g. B7, or quit): b8
 ```
 
-![Client 2 notified of the drop](screenshots/reconnect_client2.png)
+![LH-Client2 notified with PLAYER_DISCONNECTED while the server holds the game](screenshots/reconnect_client2.png)
+Figure 9: LH-Client2 notified with PLAYER_DISCONNECTED while the server holds the game
 
-![Client 2 after the resume](screenshots/reconnect_client2_resumed.png)
+![LH-Client2 after the resume: the game continues in turn order](screenshots/reconnect_client2_resumed.png)
+Figure 10: LH-Client2 after the resume: the game continues in turn order
 
 **The same reconnection on the wire** (`sprint_5_reconnect.pcap`, filter `tcp.port == 5000`):
 
@@ -434,7 +446,7 @@ The server is one thread running one `selectors.DefaultSelector` event loop over
 
 **Why.** Battleship is turn based: two players, one shot at a time, a few hundred bytes per turn. There is no CPU-heavy work to spread across cores, so threads would add no speed. What the server does need is for one authoritative game state to be changed safely by two players' sockets and several timers. A single thread gives that by construction: every handler runs to completion before the next one starts, so the check "is it this player's turn?" and the change "fire the shot, flip the turn" can never be split by another player's message.
 
-### B.1.1 Trade-offs
+### B.1.1 Trade offs
 
 | Factor | Thread per client | One-thread `selectors` loop (chosen) |
 | ------ | ----------------- | ------------------------------------ |
@@ -444,7 +456,7 @@ The server is one thread running one `selectors.DefaultSelector` event loop over
 | **State isolation** | Each thread has its own stack, but the game session is shared and must be protected everywhere it is touched | Each connection's buffers live on its own selector key (`key.data`). The game session is touched only by the loop thread, so it needs no protection |
 | **Timers** | A blocked `recv()` cannot check a deadline, so it needs `settimeout` or a separate timer thread touching the session | `select(timeout=1.0)` wakes the loop every second to check all five timers in the same thread |
 | **Scalability** | Thread count grows with clients. Fine for 2, wasteful at thousands | `EpollSelector` on the Linux CML nodes scales to thousands of idle sockets. The limit is that one slow handler stalls everyone, which is why no handler may block |
-| **Failure mode** | Races and deadlocks that show up rarely and are hard to reproduce | A handler that blocks freezes the whole server. That is avoided by a hard rule: no `sendall`, no `settimeout`, no `sleep`, no blocking call in the server |
+| **Failure mode** | Races and deadlocks that show up rarely and are VERY hard to reproduce | A handler that blocks freezes the whole server. That is avoided by a hard rule: no `sendall`, no `settimeout`, no `sleep`, no blocking call in the server |
 
 **What it cost.** The code is more explicit than the threaded version would be. Partial reads and partial writes have to be handled by hand (the receive buffer and the receiver algorithm in blueprint #6, the send buffer in #5), and every place a socket can fail has to be named (#7). In a threaded server, `sendall` and a blocking `recv` loop hide all of that.
 
@@ -483,13 +495,12 @@ Standard library only, by design: nothing to install on the Alpine nodes beyond 
 - **The network deployment worked as designed.** One router acting as gateway, DHCP server, and authoritative DNS for `server.holland.edu` kept the topology simple, and the client resolving the name through DNS (never a hardcoded IP) meant the same command works on both client subnets.
 - **Checks generated from real code.** The wire example, the `STATE_RESUME` example, and the scores in the blueprint were generated by running the real framing and game code, so the docs cannot drift from the code without a script failing.
 
-### What Could Be Improved
+### Improvements to be made
 
-- **Reconnection should have been in the design from the start.** I dropped automatic reconnects in Sprint 1 as too complex. Adding it in Sprint 5 meant changing the blueprint, the FSM, the concurrency design, and three source files late in the project. It fit cleanly only because the server was already authoritative. If I started again, the lost-player design would have had a "held" state from Sprint 1.
-- **Rejoining by display name is weak identity.** Anyone who types the held player's name within 60 s takes the seat. It was the simplest way to meet the requirement (the client re-runs with only `-i` and `-p`), but a random resume token sent in `LOBBY_WAIT` and saved by the client, or typed back in, would close that gap.
-- **A drop the server has not noticed yet blocks the rejoin.** If the old connection dies silently (a cut link, no FIN or RST), the server still thinks the player is connected, so the returning player's `CONNECT` gets `ROOM_FULL` until the 500 s timer notices. TCP keepalive or an application heartbeat would detect a dead peer within seconds, and a resume token would let the new connection safely replace the old one at once.
-- **Turns feel slow on a lossy link.** Under 5 to 10% loss, a lost segment waits for the retransmission timer, a few hundred ms on this path. The game is correct, but it stalls. Setting `TCP_NODELAY` would stop Nagle's algorithm from holding a small message behind an unacknowledged one, but nothing at the application level can speed up TCP's recovery from the loss itself. Real games often use UDP with their own acknowledgements to avoid waiting on a lost packet, which would be a big redesign and not worth it for a turn-based game.
-- **The client is sequential.** It blocks in `input()`, so a `PLAYER_DISCONNECTED` that arrives while the player is typing a shot is only shown after they press Enter. A client using `selectors` on both the socket and stdin (Linux) would show it right away. I kept the client simple because it serves one person.
+- **Reconnection should have been in the design from the start.** I dropped automatic reconnects in Sprint 1 as too complex. Adding it in Sprint 5 required me to change the blueprint, the FSM, the concurrency design, and three source files late in the project. It fit only because the server was already authoritative. If I started again, the design would have had a "held" state from beginning.
+- **Rejoining by display name is VERY weak identity.** Anyone who types the held player name within 60 s will get the seat. It was the easiest way to meet the requirement. A random resume token sent in `LOBBY_WAIT` and saved by the client, or typed back in, would close this gap.
+- **A drop the server has not noticed yet will block the rejoin.** If the old connection dies silently, the server still still thinks the player is connected, so the returning player's `CONNECT` gets `ROOM_FULL` until the 500 s timer notices. TCP keepalive or an application heartbeat would detect a dead peer within seconds, and a resume token would let the new connection safely replace the old one at once.
+- **The client is sequential.** It blocks in `input()`, so a `PLAYER_DISCONNECTED` that arrives while the player is typing a shot is only shown after they press Enter. A client using `selectors` on both the socket and stdin (Linux) would show it right away. The client is simple because it serves one person.
 - **One game at a time.** The server has exactly two seats. Supporting several rooms would mean a dictionary of sessions keyed by room and a lobby protocol. The event loop itself would not change.
 - **More automated tests.** The checks this semester were real and scripted, but they live partly in one-off scripts. A `unittest` suite for `framing.py`, `validate.py`, and `game.py` (with fake connections, as in the Sprint 3 checks) would have caught regressions faster.
-- **Unhandled exceptions.** An unexpected exception inside a handler (a bug) still crashes `run()` and ends both players' game. Catching it per event and treating that one connection as lost would contain a bug to one player.
+- **Unhandled exceptions.** An unexpected exception inside a handler (a bug) still crashes `run()` and ends both players' game.

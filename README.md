@@ -6,7 +6,7 @@ Landon Holland's semester project for CS 457 (Computer Networks): a two-player B
 
 ## Video Walkthrough
 
-**Video:** TO FILL (link to `sprint_5_video_walkthrough.mp4`)
+**Video:** [Sprint 5 video walkthrough (YouTube)](https://youtu.be/LzFo8JAkAl8)
 
 About 10 minutes, narrated in my own voice: about 5 minutes on the network (the topology, how packets flow through `LH-R1`, DHCP and DNS, and the Wireshark traces) and about 5 minutes of the game running in CML, including a player dropping mid-game and rejoining with nothing lost.
 
