@@ -7,7 +7,7 @@
 
 ## 1. Concurrency Model
 
-The server uses **Option B: non-blocking I/O multiplexing**. It runs one thread with one `selectors.DefaultSelector`, and every socket is set to non-blocking with `sock.setblocking(False)`. All messages, error codes, and states named here are defined in [`protocol_blueprint.md`](protocol_blueprint.md) and [`fsm_specification.md`](fsm_specification.md).
+The server uses **Option B: non-blocking I/O multiplexing**. It runs one thread with one `selectors.DefaultSelector`, and every socket is set to non-blocking with `sock.setblocking(False)`. All messages, error codes, and states named here are defined in [`sprint_1_protocol.md`](sprint_1_protocol.md) and [`sprint_1_fsm.md`](sprint_1_fsm.md).
 
 ### How it works
 
@@ -15,7 +15,7 @@ The server uses **Option B: non-blocking I/O multiplexing**. It runs one thread 
 - Each pass of the event loop asks the selector which sockets are ready to read or write, then calls the handler for each ready socket one at a time.
 - A handler does its work and returns. It never waits on a socket, so the loop is always free to service the other player.
 - Each connection keeps its own receive buffer and send buffer on the selector key's `data` (blueprint #6, The Receiver Algorithm, and #5, Send Buffer Limit). A message that arrives in pieces waits in its receive buffer, and a message that cannot be sent in full waits in its send buffer.
-- The selector is called with a timeout, so the loop wakes up to check the timers (500 s placement and turn, 10 s game over, 30 s connect) even when no socket has data (blueprint #5, Timeouts).
+- The selector is called with a timeout, so the loop wakes up to check the timers (500 s placement and turn, 10 s game over, 30 s connect, and since Sprint 5 the 60 s reconnection grace timer) even when no socket has data (blueprint #5, Timeouts).
 
 ### Why Option B
 
@@ -54,7 +54,7 @@ Every client socket goes through the same five stages. The listening socket goes
 | 4. Active servicing | The socket is readable or writable, or a timer runs out | Reads and handles messages, writes queued messages, checks the timers                                     | All waiting states | Blueprint #5, #6, #7      |
 | 5. Teardown         | The player is lost or the game ended                    | Stops handling its messages, closes the socket once its send buffer is empty, unregisters it before `close()` | `GAME_OVER`, `CLEANUP`           | Blueprint #5, #7          |
 
-**One client socket's lifecycle.** From the server's side. Every client socket is in one of four states. These are socket states: the game FSM in [`fsm_specification.md`](fsm_specification.md) only ever acts on sockets that are seated. These are NOT game states. The listening socket is not shown. It is opened in `INIT` and stays listening for as long as the server runs (2.1).
+**One client socket's lifecycle.** From the server's side. Every client socket is in one of four states. These are socket states: the game FSM in [`sprint_1_fsm.md`](sprint_1_fsm.md) only ever acts on sockets that are seated. These are NOT game states. The listening socket is not shown. It is opened in `INIT` and stays listening for as long as the server runs (2.1).
 
 **Mermaid link:** [Open this diagram in the Mermaid Live Editor](https://mermaid.live/edit#pako:eNp9VEuPmzAQ_isjjhWrVu0th0osS9JIEFdAW1WlihwYCCrYKTYbodX-944Bb56qb8zje3jGvDi5LNBZgKM01_hU86rj7cPzx0wAnTEImePlOR40Fi4ICQq5zhzgCjzfD76mwdNlcUJ5LKaKJPBu8n4jVS2qqcAPWbLerG4rLIIpMAhTxa93v-Hh4fMbMyyAj9rgPXRY1UpjB6Xs6IMXhmTseqs2rZMkavTZZhP46QyABUGE7PHx5_aHt07vNM5SqTNmLNouv4WhC9-DOFmzzTZaJ5GX-l-AuJexFwXblLFt6MWrgHCDOGYx_O2xJ1v3kUdJAVu6JF2hdmHXlyWZkc_YlY08ugb50wdQkEshMNeg6xY7ezGzq0udFW8RUBTqvqqVCTByYNK3Eq8gR4GHhg8kiuZjbpyWoUWleIVWhuW-aFIkwdrB9qAH98IokXNrxmLMvGbcC-iFHa0Leo8CcrMfllJI2pkGSw2yvNrI8aJhxwsrEyrU6pSbPEdeuGRxRJRcFKckMYGS-R_UZi8HBXvscEobP4b2roTzlTcnJZxlEsGe0BtUUJ8rmHUpOO7rBsenZa__vyQXz2Yclq6bZtx6szl6VL8bNJ5x8Q4p3MmjAH7kwzWL44JDM2h5XZj_wYvJZw7htJhRIHMKLHnf0NPPxKsp5r2WySBySuquR4r0h-L0E5nDr_8As0ZSnQ) (Way easier to see)
 
@@ -259,6 +259,18 @@ The server runs one game at a time with exactly two seats (SOW 1.1). It still ha
 
 **Why at least 2 clients are served at the same time without blocking?** Every socket is non-blocking, and the loop only ever waits in `sel.select()`, which wakes as soon as either player's socket is ready (2.6). Each ready socket gets at most one `recv(4096)` and one `send()` per pass, then the loop moves to the next ready socket. So the two players take turns being serviced, and a player who sends a lot can have at most 4096 bytes handled before the other player's socket gets its turn.
 
+### 2.8 Reconnection (Sprint 5)
+
+Sprint 5 adds stateful reconnection (blueprint #5, Reconnection; FSM `WAITING_FOR_RECONNECT`). It changes the game's lifecycle, not the socket lifecycle above: a dropped player's socket still goes Seated -> Closed, unregistered before `close()` (#7). What is new is that the seat survives the socket.
+
+| Step | What happens in the one event-loop thread |
+| ---- | ----------------------------------------- |
+| Drop | The read handler gets `b""` or `ConnectionResetError`, or the write handler gets `BrokenPipeError`. In the same handler call, the game closes that socket, keeps the session (the seat's ID, name, fleet, and shots stay in `game.py`), and queues `PLAYER_DISCONNECTED` for the other player |
+| Wait | Each pass of the loop checks the 60 s grace timer next to the other timers (2.6). The 500 s timers are not checked in this state, which is how they are paused. A countdown is logged every 10 s |
+| Rejoin | The new client is an ordinary accepted socket (2.2). When its `CONNECT` names the held player, the game points the seat at the new connection object and queues `STATE_RESUME` for both players, all in one handler call |
+
+**Why it still needs no locks.** The seat is moved from the old connection to the new one by a single assignment, inside one handler, in the only thread. No other code can run between "the old socket is closed" and "the seat is held", or between "the seat is reattached" and "`STATE_RESUME` is queued". So there is no moment where a message could be handled against a half-moved seat. With a thread per client, the old client's thread (finishing its failed `recv()`) and the new client's thread (handling `CONNECT`) would both touch the seat at the same time and would need a lock around the whole handoff.
+
 ---
 
 ## 3. Thread Safety and State Isolation
@@ -454,7 +466,7 @@ All of these come from the same two records, so they can never disagree with eac
 
 ## 5. Move, Validation, and Broadcast Sequence
 
-The diagram starts after setup: both clients are connected and seated, both fleets are placed, and it is `Player_1`'s turn. Connecting and fleet placement are shown in the setup sequence diagram in [blueprint #6](protocol_blueprint.md#the-setup-in-order). First `Player_2` tries to fire out of turn, then `Player_1` fires, and the diagram shows every way the server can answer. Everything the server does after each `MOVE` arrives happens in one event-loop step (3.2).
+The diagram starts after setup: both clients are connected and seated, both fleets are placed, and it is `Player_1`'s turn. Connecting and fleet placement are shown in the setup sequence diagram in [blueprint #6](sprint_1_protocol.md#the-setup-in-order). First `Player_2` tries to fire out of turn, then `Player_1` fires, and the diagram shows every way the server can answer. Everything the server does after each `MOVE` arrives happens in one event-loop step (3.2).
 
 **Mermaid link:** [Open this diagram in the Mermaid Live Editor](https://mermaid.live/edit#pako:eNqtVlFv4jgQ_isjXo5KWXahvXtAp65YCD20FHqEtqqEFJlkaKwGO2c7RWi1__3GdpoGdrlrdcdLa3s8881834zzrZXIFFt9aGn8q0SR4IizR8W2KwH0Y6WRotyuUVXrxEgFwy4wDcOcozDQhfZNzvao4u6ZNyqYMjzhBaPTyFpesS1ChOr5yE2v4aZXu-mRG282kwZB0i2KGAx7fYiMdS0eoZBcmA58kSaDxDnQoJEZTAPY5Ii0LHKW2KU2tA1cw8108BAu4uXtYvb7Wn28nBi3W2H_RYMplYA2YePPGBduv2lRwxr2PlxeRn24nt-F0FZyBxcBJDKH87Nj3GQVZaxAYCKFImMaqTpaQ_u8c37mUdQBemAyhIPwn6ty5cb6rA0rrP7Q_qIPhMgWKFws5gtoz2-X8XzsUj17tTqARYvMVjLJmHhE3aHa8jw_LkcAhm_pwhNioUGVQtAdh7tm_9EWW3hvPhbmlOZJrAcohhkmT5i68rCiIJ-pq4K2itmxvRVIA5Kr-BpzuasiibQmpXtMSteT8tvPSHFxNXABUqWogpcEqnKksEfTIKnbAe1onH_1THpIPIUtM0mG2oOWlItxF3qd07o779Qp2eMDwp3BRQcSJC7oUArneS2Z8kUinLDhypbMWJAv6VuJfGFpBZOaa6ek7ZMXoMda6dZauR5Mx_PFdTh6s1Lqjj1B_XyzaaAmLCxXyNJ9Dfw0mMnsbjCdjOLhfL4Y2auD6SIcjB7i8WTxDoRv13ID9h3LuS2gNCfChITtdrAMY6uxPhEsCz8znN8AFCakJi8F8hI4MrdMPbmtjBub0JZrR-vaji5XIR1AWaRWLJruk5baF52u193wj3D4Nb6fzPqQSmxMiow9I5TC-tQZL5xe9OdX3FYOER1oyHHTyOeHnMY53T4ceUbWcQ4v0lyHP0ssiUMuXtsUn0kNh5YH1EZLW7PbmxH9eX0r4JnjLjgK3XgBmq6YSE_5753w33uPfzz2_-PDYxPlnrX-odMAcqZN7Bh3ZOhY4ZZxq67ACUHHTviO0ZAlFe32aGelkO-pltTN3h2JVe6Ef8T-gTf3EjaH7K-fPoFuyPFkQj3bL7vj-UwzScltQf28sQ171AbHNenDPeOVrdWBLAopDlTgOmpsk4AUtVFyj-n_oqarwXUYU__RsNhxIV5JpXE_nobhMh6F0XIxfwhH_u3X7xLTf3b_Ri25q2DYOsd6GuhEIQoaB25VfcYoKgjLMf1XLXQt_4_Wt9uvZlKSSyICrer880TREgpPRfbzaTgNB7PbGwrKkifb-_eDyXIyu4rpUYj90xU1aH3Jzv3TCqBFUUjsqf2C_GaPVi2icosr2li1UtywMjer1kp8t8b2czLai4QOjSqRdvzkq745q-3vfwMO_kkS)
 
