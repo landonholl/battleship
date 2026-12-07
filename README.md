@@ -51,6 +51,7 @@ On one machine, use `-i localhost` instead.
 | ----------- | -------------- |
 | [Combined Report](sprint5/sprint_5_report.md) | Part A: the CML link impairment settings, the annotated Wireshark analysis of retransmissions, duplicate ACKs, and delays, and the disconnect and reconnect console logs. Part B: threads vs. selectors, the libraries used and why, and the project retrospective |
 | [sprint_5_degraded_network.pcap](sprint5/sprint_5_degraded_network.pcap) | Gameplay captured on an impaired CML link |
+| [sprint_5_reconnect.pcap](sprint5/sprint_5_reconnect.pcap) | Supporting capture: a player dropping and rejoining on the impaired link (FIN, `PLAYER_DISCONNECTED`, new handshake, `STATE_RESUME`) |
 | Video walkthrough | See [Video Walkthrough](#video-walkthrough) above |
 | Stateful reconnection | [server.py](server.py), [game.py](game.py), [client.py](client.py). Spec: blueprint #5 Reconnection, the `PLAYER_DISCONNECTED` and `STATE_RESUME` messages in #2, and the FSM's `WAITING_FOR_RECONNECT` state |
 

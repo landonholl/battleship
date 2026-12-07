@@ -8,6 +8,7 @@
 | ----------- | ---- |
 | This report (Part A and Part B) | `sprint_5_report.md` |
 | Degraded network capture | [sprint_5_degraded_network.pcap](sprint_5_degraded_network.pcap) |
+| Reconnection capture (supporting, also impaired) | [sprint_5_reconnect.pcap](sprint_5_reconnect.pcap) |
 | Video walkthrough | TO FILL (link to `sprint_5_video_walkthrough.mp4`) |
 | Reconnection code | [server.py](../server.py), [game.py](../game.py), [client.py](../client.py) |
 | Reconnection spec | [Protocol Blueprint](../docs/sprint_1_protocol.md) #5 Reconnection, `PLAYER_DISCONNECTED` and `STATE_RESUME` in #2; [FSM](../docs/sprint_1_fsm.md) `WAITING_FOR_RECONNECT` |
@@ -22,21 +23,47 @@ The impairment is on the link between `LH-R1` `Gi0/3` and `LH-Server` `eth0` (Su
 
 | Parameter | Required | Set to |
 | --------- | -------- | ------ |
-| Latency | 100 ms to 250 ms RTT | TO FILL ms |
+| Latency | 100 ms to 250 ms RTT | 60 ms each way, measured RTT 93 to 137 ms (avg 114 ms) |
 | Jitter | 20 ms | 20 ms |
-| Packet loss | 5% to 10% | TO FILL % |
+| Packet loss | 5% to 10% | 10% |
+| Bandwidth | | 0 (no limit) |
 
 ![CML Link Condition on the LH-R1 Gi0/3 to LH-Server link](screenshots/cml_link_condition.png)
 
 **Checking the RTT from a client.** `ping` from `LH-Client1` to the server crosses the impaired link, so it shows the round trip time and loss the game sees:
 
 ```text
-TO FILL: LH-Client1:~$ ping -c 20 192.168.20.100
+lh-c1:~/battleship$ ping -c 20 192.168.20.100
+PING 192.168.20.100 (192.168.20.100): 56 data bytes
+64 bytes from 192.168.20.100: seq=0 ttl=42 time=93.437 ms
+64 bytes from 192.168.20.100: seq=1 ttl=42 time=120.511 ms
+64 bytes from 192.168.20.100: seq=2 ttl=42 time=113.256 ms
+64 bytes from 192.168.20.100: seq=3 ttl=42 time=98.518 ms
+64 bytes from 192.168.20.100: seq=4 ttl=42 time=124.354 ms
+64 bytes from 192.168.20.100: seq=5 ttl=42 time=105.688 ms
+64 bytes from 192.168.20.100: seq=8 ttl=42 time=127.830 ms
+64 bytes from 192.168.20.100: seq=9 ttl=42 time=114.891 ms
+64 bytes from 192.168.20.100: seq=10 ttl=42 time=110.755 ms
+64 bytes from 192.168.20.100: seq=11 ttl=42 time=122.016 ms
+64 bytes from 192.168.20.100: seq=13 ttl=42 time=122.145 ms
+64 bytes from 192.168.20.100: seq=15 ttl=42 time=117.128 ms
+64 bytes from 192.168.20.100: seq=16 ttl=42 time=93.403 ms
+64 bytes from 192.168.20.100: seq=17 ttl=42 time=109.260 ms
+64 bytes from 192.168.20.100: seq=18 ttl=42 time=121.536 ms
+64 bytes from 192.168.20.100: seq=19 ttl=42 time=136.558 ms
+
+--- 192.168.20.100 ping statistics ---
+20 packets transmitted, 16 packets received, 20% packet loss
+round-trip min/avg/max = 93.403/114.455/136.558 ms
 ```
 
 ![LH-Client1 ping across the impaired link](screenshots/client1_ping_impaired.png)
 
-TO FILL: one sentence on the result, e.g. "The average RTT is X ms (it was about 3 ms without impairment in Sprint 4 #5.1), and N of 20 replies were lost."
+**What the ping shows.**
+
+- **Latency is applied in each direction.** A 60 ms setting gave an average RTT of 114 ms, so CML adds the delay once on the way to the server and once on the way back (60 + 60 = 120 ms, minus a little for the 20 ms jitter averaging out). Without impairment the same ping averaged about 3 to 6 ms (Sprint 4 #5.1).
+- **Jitter spreads the RTT.** The replies range from 93 ms to 137 ms.
+- **Loss compounds over a round trip.** 4 of 20 replies were lost (seq 6, 7, 12, 14), which is 20%. A ping is lost if either the request or the reply is dropped, and with 10% loss each way that happens with probability 1 - 0.9 x 0.9 = 19%. A TCP segment and its ACK are exposed in the same way.
 
 ---
 
@@ -50,41 +77,85 @@ TO FILL: one sentence on the result, e.g. "The average RTT is X ms (it was about
 - **Duplicate ACKs appear mostly after spurious retransmissions.** Jitter and the 100 ms+ delay make some ACKs arrive after the sender's timer already fired. The resent copy reaches a receiver that already has those bytes, and the receiver answers with a duplicate ACK (with a D-SACK block). Jitter can also reorder segments, which Wireshark flags as out-of-order.
 - **The game is unaffected.** TCP delivers every byte in order, and the newline framing (blueprint #6) does not care how the bytes were grouped or how late they came. The only effect a player sees is delay.
 
+### What is in the capture
+
+83 s, 695 packets, 671 of them game traffic on port 5000: three games between `alice` (`LH-Client1`, `192.168.10.2`) and `bobert` (`LH-Client2`, `192.168.11.2`), with two drops and reconnections during play.
+
+To get enough traffic for loss to show up, each player's keyboard input was typed by a shell pipeline, as in the Sprint 3 execution log: `bobert` placed his fleet in rows A to E, and `alice` fired at those cells (with one repeated cell and one off-board cell, which show up as `ALREADY_FIRED` and `INVALID_COORD`), so a game takes about 33 shots instead of 100 or more. The game, the server, and the network are unchanged. Only the typing is automated.
+
+| Time (s) | TCP streams | What happened |
+| -------- | ----------- | ------------- |
+| 0 to 18 | 0, 1 | Game 1: `alice` sinks `bobert`'s fleet, `GAME_OVER` (`FLEET_DESTROYED`) |
+| 32 to 60 | 2, 3, then 4 | Game 2: `alice` drops at 41.95 s (Ctrl+C, FIN in frame 289), rejoins on a new connection (stream 4, SYN in frame 300), gets `STATE_RESUME` in frame 307, and wins at 60.5 s |
+| 64 to 79 | 5, 6, then 7 | Game 3: `bobert` drops at 71.40 s (FIN, frame 544), rejoins (stream 7, SYN in frame 556), and both players get `STATE_RESUME` (frames 563, 564). `alice`'s scripted input had spent one move on a `WRONG_PHASE` during the pause, so it ran out one shot short of winning. Running out of input counts as typing `quit`, so her client sent `DISCONNECT` (frame 683) and `bobert` won by forfeit (frame 688): #5 row 2, working as specified |
+
+Wireshark's TCP analysis over the whole capture:
+
+| Display filter | Count | Meaning here |
+| -------------- | ----- | ------------ |
+| `tcp.analysis.retransmission` | **22** | Segments sent again after a loss (one is also flagged spurious: the original had arrived) |
+| `tcp.analysis.duplicate_ack` | **14** | ACKs that repeat the previous ACK number: the receiver is missing bytes, or got bytes it already had |
+| `tcp.analysis.out_of_order` | **6** | Segments that arrived with a lower sequence number than one already seen, mostly retransmissions filling a gap |
+| `tcp.analysis.lost_segment` | **13** | "Previous segment not captured": a gap in the sequence numbers where a segment was dropped |
+| `tcp.options.sack.dsack` | **11** | ACKs carrying a D-SACK block: the receiver telling the sender it got the same bytes twice |
+| `tcp.analysis.fast_retransmission` | 0 | As expected for this traffic: never 3 dup ACKs in a row (see above) |
+
 ### A.2.1 TCP Retransmissions (`tcp.analysis.retransmission`)
 
 ![Wireshark: tcp.analysis.retransmission](screenshots/wireshark_retransmissions.png)
 
-| Packet | Time | Direction | What it shows |
-| ------ | ---- | --------- | ------------- |
-| TO FILL | TO FILL | e.g. `192.168.20.100:5000` -> `192.168.10.2` | The original segment carrying a `STATE_UPDATE` (Follow TCP Stream shows the JSON) |
-| TO FILL | TO FILL | same | `[TCP Retransmission]` of the same sequence number, TO FILL ms later (the RTO) |
+The clearest one is the first, at the very start of game 1 on `bobert`'s connection (stream 1). After both fleets were placed, the server wrote `FLEET_ACCEPTED` and the first `STATE_UPDATE` to `bobert` in one step (the coalesced 591 bytes from blueprint #6, Coalescing), then the `STATE_UPDATE` after `alice`'s first shot:
 
-TO FILL: total count from the status bar with the filter applied ("Displayed: N"), and one sentence explaining which message was resent and why (the original or its ACK was dropped by the 5 to 10% loss).
+| Frame | Time (s) | Direction | Seq | Len | What it shows |
+| ----- | -------- | --------- | --- | --- | ------------- |
+| (not captured) | about 7.3 | server -> `bobert` | 419 | 591 | `FLEET_ACCEPTED` + `STATE_UPDATE`, dropped by the impairment |
+| 32 | 7.585 | server -> `bobert` | 1010 | 549 | The next `STATE_UPDATE` (after `alice` fired at A1). Wireshark flags `[TCP Previous segment not captured]`: bytes 419 to 1009 are missing |
+| 33 | 7.635 | `bobert` -> server | | 0 | `[TCP Dup ACK 21#1]`: `bobert` still acknowledges only up to 419, with a SACK block 1010-1559 saying "I have the segment after the gap" |
+| 34 | 8.010 | server -> `bobert` | 419 | 591 | **`[TCP Retransmission]`** of the lost 591 bytes, 425 ms after the original (Wireshark's RTO field). Follow TCP Stream shows it is `FLEET_ACCEPTED` then `STATE_UPDATE` |
+
+So for 425 ms, `bobert`'s client had the second `STATE_UPDATE` in its OS buffer but could not see it: TCP holds back bytes after a gap until the gap is filled. Once frame 34 arrived, the client got all three messages in order, and the game went on as if nothing happened. The other 21 retransmissions follow the same pattern, mostly 300 to 450 ms after the original.
 
 ### A.2.2 Duplicate ACKs and Out-of-Order Segments (`tcp.analysis.duplicate_ack`, `tcp.analysis.out_of_order`)
 
 ![Wireshark: tcp.analysis.duplicate_ack](screenshots/wireshark_duplicate_acks.png)
 
-| Packet | Time | Direction | What it shows |
-| ------ | ---- | --------- | ------------- |
-| TO FILL | TO FILL | TO FILL | `[TCP Dup ACK N#1]`: the receiver repeats its last ACK number because it got bytes it already had, or a segment past a gap |
-| TO FILL | TO FILL | TO FILL | The segment the dup ACK points back to (Wireshark's "This is a dup ACK to frame N" link) |
+| Frame | Time (s) | Direction | What it shows |
+| ----- | -------- | --------- | ------------- |
+| 33 | 7.635 | `bobert` -> server | `[TCP Dup ACK 21#1]`, from A.2.1: a duplicate of the ACK in frame 21 (ack 419), because the segment at 419 was lost and a later one (1010) arrived. Its SACK block (1010-1559) names exactly what arrived past the gap |
+| 247 | 38.315 | `alice` -> server | `[TCP Dup ACK 236#1]` on `alice`'s game 2 connection (stream 2): the same situation on a different player's connection, with SACK 1561-2111 |
+| 248 | 38.378 | server -> `alice` | `[TCP Out-Of-Order]`: the missing segment (seq 1012, a 549-byte `STATE_UPDATE`) arriving after the later one, filling the gap the dup ACK in frame 247 reported |
+| 546, 547 | 71.447, 71.486 | server -> `bobert` | `[TCP Dup ACK 536#1]` and `[TCP Dup ACK 536#2]`: two duplicates in a row, during `bobert`'s drop in game 3. His client's FIN arrived before his last `MOVE` (the `MOVE` was lost and resent in frame 548), so the server kept acknowledging only up to the gap |
+| 296 | 42.399 | `bobert` -> server | `[TCP Dup ACK 290#1]`: `bobert` is missing the `PLAYER_DISCONNECTED` (bytes 5960 to 6091) but has the `WRONG_PHASE` `ERROR` after it (SACK 6092-6312). This is the start of the timeout sequence in A.2.3 |
 
-TO FILL: count, and one sentence per highlighted packet. If out-of-order segments were captured, add `tcp.analysis.out_of_order` to the filter and explain one.
+**Why no fast retransmit.** Fast retransmit needs 3 duplicate ACKs, so 3 segments sent after the lost one. The most this game ever had in flight behind a lost segment was 1 or 2 (a `STATE_UPDATE` plus a `PLAYER_DISCONNECTED` or `ERROR`), so every recovery here waited for the retransmission timer. Frames 546 and 547 (`#1`, `#2`) are as close as it got.
+
+**What TCP did for the game in frame 548.** `bobert`'s last `MOVE` was lost, and his FIN went out after it. The server's TCP would not hand the FIN (EOF) to the game until the `MOVE` was retransmitted and delivered, so the server handled the shot first and the drop second, in the same order the client sent them. In-order delivery kept the game logic right even under loss.
 
 ### A.2.3 Timeouts and RTT Delays During Message Exchanges
 
-![Wireshark: delta time and ACK RTT during a turn](screenshots/wireshark_rtt_delay.png)
+![Wireshark: exponential backoff of the PLAYER_DISCONNECTED retransmissions](screenshots/wireshark_rtt_delay.png)
 
-Columns added: `frame.time_delta_displayed` (time since the previous shown packet) and `tcp.analysis.ack_rtt` (time from a segment to the ACK that covers it).
+Columns added: `frame.time_delta_displayed` (time since the previous shown packet), `tcp.analysis.ack_rtt` (time from a segment to the ACK that covers it), and `tcp.analysis.rto` (time from the original segment to a retransmission). Filter: `tcp.stream eq 3 && frame.number >= 286 && frame.number <= 319`.
 
-| Packet | Time | Message | Delta | ACK RTT | What it shows |
-| ------ | ---- | ------- | ----- | ------- | ------------- |
-| TO FILL | | `MOVE` from the client | | | |
-| TO FILL | | `STATE_UPDATE` from the server | | TO FILL ms | About the configured RTT, compared with about 3 ms unimpaired in Sprint 4 |
-| TO FILL | | Retransmission after a loss | TO FILL ms | | The gap is the retransmission timeout: the turn took this much longer for the player |
+**Normal RTT.** Over the whole capture, 391 ACKs give an ACK RTT of 41 ms minimum, **67 ms median**, and 91 ms at the 90th percentile. That is about half of ping's 114 ms in A.1 because Wireshark measures from the capture point, and the tap sits partway along the impaired link, so each measured round trip crosses only one of the two 60 ms delays. Either way it is 10 to 20 times the unimpaired RTT from Sprint 4 (3 to 6 ms), and the 20 ms jitter shows as the spread between minimum and 90th percentile.
 
-TO FILL: a short paragraph. Suggested points: the ACK RTT clusters around the configured latency, spread out by the 20 ms jitter; a turn with a lost segment takes one RTO longer; and the Statistics > TCP Stream Graphs > Round Trip Time graph (optional screenshot) shows the spread.
+**A timeout with exponential backoff.** When `alice` dropped in game 2, the server sent `bobert` a `PLAYER_DISCONNECTED`, and it took 5 s to get through:
+
+| Frame | Time (s) | Direction | Seq | What it shows |
+| ----- | -------- | --------- | --- | ------------- |
+| (not captured) | about 42.1 | server -> `bobert` | 5960 | `PLAYER_DISCONNECTED` (132 bytes), dropped. Frame 293 is flagged `[TCP Previous segment not captured]` |
+| 294 | 42.346 | server -> `bobert` | 6092 | `ERROR` (`WRONG_PHASE`, "The game is paused while Player_1 reconnects"), the reply to the shot `bobert`'s script fired during the pause |
+| 296 | 42.399 | `bobert` -> server | | Dup ACK: has 6092-6312 (the `ERROR`), still missing 5960 |
+| 297 | 42.453 | server -> `bobert` | 5960 | 1st resend of `PLAYER_DISCONNECTED` |
+| 302 | 43.478 | server -> `bobert` | 5960 | **`[TCP Retransmission]`**, RTO 1.13 s after the original |
+| 309 | 44.752 | server -> `bobert` | 5960 | **`[TCP Retransmission]`**, RTO 2.41 s |
+| 312 | 47.317 | server -> `bobert` | 5960 | **`[TCP Retransmission]`**, RTO 4.97 s |
+| 313 | 47.370 | `bobert` -> server | | ACK of everything up to 6312, with a D-SACK for 5960-6091 (he had received one of the copies before, but its ACK was lost). ACK RTT **5.02 s**, the longest in the capture |
+| 314 | 49.108 | server -> `bobert` | 6312 | `bobert`'s `STATE_RESUME` (829 bytes) |
+
+The gaps between the resends roughly double (1.0 s, 1.3 s, 2.6 s): this is TCP's exponential backoff, where every timeout without an ACK doubles the retransmission timer so a congested or broken path is not flooded. Here it was bad luck at 10% loss: the original, then copies or their ACKs, were dropped several times in a row.
+
+**What this meant for the game.** `alice` had already rejoined and received her `STATE_RESUME` at 44.01 s (frame 307), but `bobert`'s `STATE_RESUME` could not be delivered ahead of the stuck `PLAYER_DISCONNECTED`, since TCP delivers bytes in order. It reached the wire at 49.11 s (frame 314), 5 s after `alice`'s, and `bobert`'s next `MOVE` followed 0.14 s later (frame 316). The game state was never at risk: the server had already moved on, and the client simply saw both messages late, in the right order. This head-of-line blocking is the cost of using TCP, and is discussed in Part B.3.
 
 ---
 
@@ -100,39 +171,124 @@ A deliberate `quit` still ends the game at once: the client sends `DISCONNECT`, 
 
 ### A.3.1 CML Run (Under Impairment)
 
-TO FILL: the server and client consoles from the CML run. The filled in sections below should show the drop, the held state with the countdown, and the resume.
+This run is in CML, with the link impairment from A.1 active, and the packets are in [sprint_5_reconnect.pcap](sprint_5_reconnect.pcap) (captured on the impaired `Gi0/3` link). `alice` (Player_1, `LH-Client1`) and `bobert` (Player_2, `LH-Client2`) placed their fleets, then `alice` pressed Ctrl+C at her first turn and ran the client again 5 s later. (The server clock is UTC.)
 
-**Client 1 (`LH-Client1`), stopped with Ctrl+C mid-game:**
-
-```text
-TO FILL
-```
-
-**Server (`LH-Server`): the drop is caught, the state is held, the countdown, the reconnection:**
+**Server (`LH-Server`): the drop is caught, the state is held, the reconnection is recognized, and play continues:**
 
 ```text
-TO FILL
+lh-c3:~/battleship$ python3 server.py -p 5000
+[01:01:48] listening on 0.0.0.0:5000
+[01:01:48] [FSM] INIT -> WAITING_FOR_PLAYERS
+[01:01:56] accepted connection from 192.168.10.2:58652
+[01:02:05] Player_1 joined as alice
+[01:02:08] accepted connection from 192.168.11.2:56648
+[01:02:12] Player_2 joined as bobert
+[01:02:12] [FSM] WAITING_FOR_PLAYERS -> GAME_START
+[01:02:12] [FSM] GAME_START -> FLEET_PLACEMENT
+[01:02:18] Player_2 fleet accepted
+[01:02:19] Player_1 fleet accepted
+[01:02:19] [FSM] FLEET_PLACEMENT -> PLAYER_TURN
+[01:02:31] Player_1 dropped in PLAYER_TURN: recv() returned b'' (EOF)
+[01:02:31] closed connection Player_1
+[01:02:31] [FSM] PLAYER_TURN -> WAITING_FOR_RECONNECT
+[01:02:31] Player_1 is TEMPORARILY_DISCONNECTED. Seat held for 60 s, game state kept in memory (0 shots fired, ships afloat Player_1 5, Player_2 5, Player_1 to move)
+[01:02:34] accepted connection from 192.168.10.2:58430
+[01:02:36] Player_1 (alice) reconnected from 192.168.10.2:58430 after 5 s
+[01:02:36] [FSM] WAITING_FOR_RECONNECT -> PLAYER_TURN
+[01:02:36] STATE_RESUME to both players (0 shots fired, ships afloat Player_1 5, Player_2 5, Player_1 to move)
+[01:02:49] [FSM] PLAYER_TURN -> EVALUATE_MOVE
+[01:02:49] Player_1 fires at B3: MISS
+[01:02:49] [FSM] EVALUATE_MOVE -> CHECK_WIN
+[01:02:49] [FSM] CHECK_WIN -> PLAYER_TURN
+[01:02:54] [FSM] PLAYER_TURN -> EVALUATE_MOVE
+[01:02:54] Player_2 fires at B8: MISS
+[01:02:54] [FSM] EVALUATE_MOVE -> CHECK_WIN
+[01:02:54] [FSM] CHECK_WIN -> PLAYER_TURN
 ```
 
-On the Alpine nodes, Ctrl+C makes the client exit normally, so its OS sends a FIN and the server logs `recv() returned b'' (EOF)` (#5 row 3). A killed process or a reset shows `caught ConnectionResetError` instead (#5 row 4). Both are handled the same way.
-
-**Client 2 (`LH-Client2`), notified and resumed:**
-
-```text
-TO FILL
-```
-
-**Client 1 relaunched (`python3 client.py -i server.holland.edu -p 5000`), resumed with nothing lost:**
-
-```text
-TO FILL
-```
+On the Alpine nodes, Ctrl+C makes the client exit normally, so its OS sends a FIN and the server logs `recv() returned b'' (EOF)` (#5 row 3). A killed process or a reset shows `caught ConnectionResetError` instead (#5 row 4), as in the localhost run in A.3.2. Both are handled the same way. `alice` was back 5 s later, before the first countdown line. In an earlier CML test the rejoin took 17 s, and the server logged `waiting for Player_1 to reconnect: 50 s left, state still held (...)` while it waited.
 
 ![Server console during the drop and reconnection](screenshots/reconnect_server.png)
 
+**Client 1 (`LH-Client1`): Ctrl+C at her turn, then relaunched with the same name.** It never saw `LOBBY_WAIT` or `GAME_START` on the new connection. Its ID, the opponent's name, the fleet, the score, and the turn all came from one `STATE_RESUME`. The fleet is the same one she placed before the drop ([before](screenshots/reconnect_client1_before.png)):
+
+```text
+>>> Your Turn <<<
+Fire at (e.g. B7, or quit): ^C
+Client stopped (Ctrl+C). If a game was running, run the client again with the same display name to rejoin it.
+lh-c1:~/battleship$ python3 client.py -i server.holland.edu -p 5000
+Resolved server.holland.edu -> 192.168.20.100
+Connected to server.holland.edu (192.168.20.100) on port 5000.
+Your display name (1 to 20 letters a-z, the same name rejoins a game you dropped out of): alice
+
+=== RESUMED: you are Player_1 again, vs bobert (Player_2). Nothing was lost. ===
+
+==============================================================
+Your fleet (alice)                   Your shots at bobert
+    1  2  3  4  5  6  7  8  9 10         1  2  3  4  5  6  7  8  9 10
+ A  .  .  .  .  .  .  .  .  .  .      A  .  .  .  .  .  .  .  .  .  .
+ B  .  .  .  S  S  .  .  .  .  .      B  .  .  .  .  .  .  .  .  .  .
+ C  .  .  .  .  .  .  .  .  .  .      C  .  .  .  .  .  .  .  .  .  .
+ D  .  .  .  .  .  .  .  .  .  .      D  .  .  .  .  .  .  .  .  .  .
+ E  .  .  .  .  .  .  .  .  .  .      E  .  .  .  .  .  .  .  .  .  .
+ F  S  .  .  S  .  S  S  S  .  .      F  .  .  .  .  .  .  .  .  .  .
+ G  S  .  .  S  .  .  .  .  .  .      G  .  .  .  .  .  .  .  .  .  .
+ H  S  .  .  S  .  .  .  .  .  .      H  .  .  .  .  .  .  .  .  .  .
+ I  S  .  .  .  S  S  S  S  .  .      I  .  .  .  .  .  .  .  .  .  .
+ J  S  .  .  .  .  .  .  .  .  .      J  .  .  .  .  .  .  .  .  .  .
+S ship   X hit   # sunk   O miss   . water / not fired at
+Score: ships afloat: you 5, bobert 5  |  shots fired this game: 0
+>>> Your Turn <<<
+Fire at (e.g. B7, or quit): b3
+
+==============================================================
+You fired at B3: MISS
+...
+Score: ships afloat: you 5, bobert 5  |  shots fired this game: 1
+Waiting for bobert (Player_2) to fire...
+```
+
 ![Client 1 relaunched, STATE_RESUME](screenshots/reconnect_client1.png)
 
-![Client 2 notified and resumed](screenshots/reconnect_client2.png)
+**Client 2 (`LH-Client2`): notified of the drop, then resumed.** It stayed connected the whole time and got `PLAYER_DISCONNECTED`, then `STATE_RESUME`, and the turn order carried on (alice's B3, then bobert's B8):
+
+```text
+Waiting for alice (Player_1) to fire...
+
+[!] alice (Player_1) lost their connection. The server is holding the game for 60 s while they reconnect...
+
+=== alice reconnected. The game resumes. ===
+
+==============================================================
+Your fleet (bobert)                  Your shots at alice
+...
+Score: ships afloat: you 5, alice 5  |  shots fired this game: 0
+Waiting for alice (Player_1) to fire...
+
+==============================================================
+alice fired at B3: MISS
+...
+Score: ships afloat: you 5, alice 5  |  shots fired this game: 1
+>>> Your Turn <<<
+Fire at (e.g. B7, or quit): b8
+```
+
+![Client 2 notified of the drop](screenshots/reconnect_client2.png)
+
+![Client 2 after the resume](screenshots/reconnect_client2_resumed.png)
+
+**The same reconnection on the wire** (`sprint_5_reconnect.pcap`, filter `tcp.port == 5000`):
+
+| Frames | Time (s) | What it shows |
+| ------ | -------- | ------------- |
+| 39, 40, 42 | 41.55 to 41.70 | `alice`'s old connection (`192.168.10.2:58652`) closes with FIN, FIN, ACK: Ctrl+C made the client exit, and its OS closed the socket cleanly |
+| 41 | 41.64 | `PLAYER_DISCONNECTED` (`"player_id":"Player_1","grace_period":60`) to `bobert` (`192.168.11.2:56648`), in the same event-loop step as the close |
+| 45, 46, 47 | 44.69 to 44.80 | A new 3-way handshake from a new source port, `192.168.10.2:58430`: the relaunched client |
+| 49 | 46.81 | `CONNECT` with `"player_id":null` and `"display_name":"alice"`: an ordinary first message, which the server matches to the held seat |
+| 51, 52 | 46.90, 46.91 | `STATE_RESUME` to both players, 758 and 757 bytes (each with its own view), 10 ms apart |
+| 56 to 58 | 59.27 to 59.33 | `alice`'s `MOVE` (B3) on the new connection and a `STATE_UPDATE` to each player: the game goes on |
+
+Even this short capture shows the impairment: frame 29 is a **retransmission** of a `FLEET_ACCEPTED` 690 ms after the original (frame 28), and in frame 30 the client answers with a **D-SACK** block, which tells the server it already had those bytes. The original got through, and only its ACK was lost or late, so the retransmission was spurious.
 
 ### A.3.2 Scripted Verification Run (localhost)
 
